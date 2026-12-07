@@ -5,6 +5,9 @@
 #        merge.sh [--project slug] --test-only <name>
 # --test-only runs the project's tests (BENCH_TEST_CMD, else TEST_CMD) on the branch tip in its worktree and stops:
 # no lock, no merge, nothing in the main checkout. Log: .ws-evidence/test-only.log in the worktree. ws bench uses it.
+# A suite run that refuses to start because another selftest holds its lock (exit 3, "another selftest is running")
+# is not a test failure: merge waits WS_MERGE_LOCK_RETRY_S (default 30) and retries up to WS_MERGE_TEST_TIMEOUT, then
+# exits 3 with nothing merged and the branch and worktree left in place.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 slug="" need_review=true test_only=false no_review_reason="" need_look=true no_look_reason="" keep_evidence_all=false
@@ -35,13 +38,42 @@ name="${1:?usage: merge.sh [flags] <name> <reviewed-sha>}"
 load_project "$slug"; wt="$(worktree_dir "$name")"; br="$(branch_of "$name")"
 [[ "$WS_MERGE_TEST_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || die "WS_MERGE_TEST_TIMEOUT is '$WS_MERGE_TEST_TIMEOUT'; it must be a whole number of seconds"
 [[ "${WS_EVIDENCE_MAX_MB:-25}" =~ ^[0-9]+$ ]] || die "WS_EVIDENCE_MAX_MB is '$WS_EVIDENCE_MAX_MB'; it must be a whole number of megabytes"
-# Runs a test command in a directory under WS_MERGE_TEST_TIMEOUT, output to a log; returns its exit status.
+# Runs a test command in a directory under WS_MERGE_TEST_TIMEOUT, or a shorter limit given as the fourth argument,
+# output to a log; returns its exit status. The shorter limit lets a lock retry share the run's total timeout.
 # A runner that finishes its tests but never exits (an open timer or promise) would otherwise hold the merge lock
 # forever. timeout(1), not run in the foreground, puts itself and the command in their own process group and
 # signals the whole group, so the runner's workers die with it. The lock's descriptor is closed for the command
 # so nothing it leaves running can keep the lock.
-run_suite() {
-  ( cd "$1" && exec timeout --kill-after=30 "$WS_MERGE_TEST_TIMEOUT" bash -c "$2" ) > "$3" 2>&1 9>&-
+# The suite's own lock wait is capped just below this run's limit: a retry with only a few seconds left would
+# otherwise wait the suite's full WS_SELFTEST_LOCK_WAIT and be killed before it could print its refusal, so the
+# merge would report a timeout instead of the refusal it must act on.
+run_suite() { # <dir> <command> <log> [seconds]
+  local limit="${4:-$WS_MERGE_TEST_TIMEOUT}" wait
+  # Ten seconds of headroom when the limit allows, else half of it, so the suite can print its refusal and exit;
+  # never longer than the suite's configured wait, so an ordinary first run keeps its own setting.
+  wait=$(( limit > 20 ? limit - 10 : limit - limit / 2 ))
+  [ "$wait" -ge 1 ] || wait=1
+  [ "$wait" -le "${WS_SELFTEST_LOCK_WAIT:-900}" ] || wait="${WS_SELFTEST_LOCK_WAIT:-900}"
+  ( cd "$1" && export WS_SELFTEST_LOCK_WAIT="$wait" && exec timeout --kill-after=30 "$limit" bash -c "$2" ) > "$3" 2>&1 9>&-
+}
+# Whether an exit status and log mean the project suite refused to start because another selftest holds its lock,
+# the suite's exit 3 refusal. Any other status, or an ordinary test failure, is not a refusal.
+suite_refused() { # <rc> <log>
+  [ "$1" -eq 3 ] && grep -qxE 'another selftest is running \(lock .*\); not starting' "$2"
+}
+# Undoes a merge commit the tests or verify rejected. A merge commit that origin already has is not reset: the
+# failure cannot undo a pushed commit, so it names the commit and leaves the branch where it is.
+undo_merge() {
+  local upstream merge_head
+  upstream=$(git -C "$PROJECT_PATH" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) \
+    || upstream="origin/$PROJECT_BRANCH"
+  if git -C "$PROJECT_PATH" rev-parse --verify -q "$upstream" >/dev/null 2>&1 \
+    && git -C "$PROJECT_PATH" merge-base --is-ancestor HEAD "$upstream"; then
+    merge_head=$(git -C "$PROJECT_PATH" rev-parse HEAD)
+    printf 'ws: merge commit %s is pushed to %s; nothing was undone\n' "$merge_head" "$upstream" >&2
+    return 0
+  fi
+  git -C "$PROJECT_PATH" reset --hard ORIG_HEAD -q
 }
 # Whether an exit status from run_suite, after a run of the given seconds, means the limit stopped it: 124 when
 # the TERM ended it, 137 when the KILL 30 s later did.
@@ -155,6 +187,10 @@ if $test_only; then
   echo "exit $rc" >> "$log"
   exit "$rc"
 fi
+# A merge has no builder run pid of its own: record one for the time it runs, so `ws watch` shows its stage and a
+# dead process leaves nothing to mistake for a live merge.
+echo $$ > "$RUNS/$name.merge.pid"
+trap 'rm -f "$RUNS/$name.merge.pid"' EXIT
 pin="${2:?missing the reviewed SHA}"
 # A marker left by a merge whose tests or push did not finish names a commit already on the branch. Starting another
 # merge would overwrite it, and if this merge's tests fail the earlier commit would stay unverified with nothing
@@ -316,6 +352,25 @@ if [ -n "$TEST_CMD" ]; then
   echo "running tests on $merged: $TEST_CMD"
   t0=$(date +%s)
   run_suite "$PROJECT_PATH" "$TEST_CMD" "$log"; rc=$?; secs=$(( $(date +%s) - t0 ))
+  while suite_refused "$rc" "$log"; do
+    remaining=$(( WS_MERGE_TEST_TIMEOUT - ( $(date +%s) - t0 ) ))
+    [ "$remaining" -gt 0 ] || break
+    echo "another suite holds the selftest lock; waiting"
+    pause="${WS_MERGE_LOCK_RETRY_S:-30}"
+    [ "$pause" -le "$remaining" ] || pause="$remaining"
+    sleep "$pause"
+    remaining=$(( WS_MERGE_TEST_TIMEOUT - ( $(date +%s) - t0 ) ))
+    [ "$remaining" -gt 0 ] || break
+    run_suite "$PROJECT_PATH" "$TEST_CMD" "$log" "$remaining"; rc=$?; secs=$(( $(date +%s) - t0 ))
+  done
+  if suite_refused "$rc" "$log"; then
+    secs=$(( $(date +%s) - t0 ))
+    undo_merge
+    rm -f "$RUNS/merge.unfinished"
+    restore_allowed
+    echo "another suite held the selftest lock for ${secs} s; nothing merged, branch and worktree left in place" >&2
+    exit 3
+  fi
   if [ "$rc" -eq 0 ]; then
     # The tests passed but the push has not run yet: a crash during the restore below or the push must still name
     # the commit left unpushed on main, so the marker moves to the push stage instead of being removed.
@@ -338,15 +393,15 @@ if [ -n "$TEST_CMD" ]; then
     fi
     [ "$secs" -gt "${WS_SUITE_WARN_S:-300}" ] && echo "ws: the suite took ${secs}s, over WS_SUITE_WARN_S=${WS_SUITE_WARN_S:-300}. Every merge pays this; a builder task to speed up the slowest test files pays for itself in a few merges (one such task took a suite from 28 min to 2 min for \$3.75)."
   elif timed_out "$rc" "$secs"; then
-    git -C "$PROJECT_PATH" reset --hard ORIG_HEAD -q
+    undo_merge
     rm -f "$RUNS/merge.unfinished"
     restore_allowed
-    show_timeout_log "$log"; die "the suite timed out after ${WS_MERGE_TEST_TIMEOUT} s (WS_MERGE_TEST_TIMEOUT) on the merged tree; merge undone. Log: ${log#"$WS/"}"
+    show_timeout_log "$log"; die "the suite timed out after ${WS_MERGE_TEST_TIMEOUT} s (WS_MERGE_TEST_TIMEOUT) on the merged tree; merge undone unless its commit is already pushed. Log: ${log#"$WS/"}"
   else
-    git -C "$PROJECT_PATH" reset --hard ORIG_HEAD -q
+    undo_merge
     rm -f "$RUNS/merge.unfinished"
     restore_allowed
-    tail -n 30 "$log"; die "tests failed on the merged tree; merge undone. Log: ${log#"$WS/"}"
+    tail -n 30 "$log"; die "tests failed on the merged tree; merge undone unless its commit is already pushed. Log: ${log#"$WS/"}"
   fi
 else printf '%s %s %s push\n' "$name" "$tip" "$merged_full" > "$RUNS/merge.unfinished"; echo "no TEST_CMD for $SLUG; merging without a test gate"; fi
 # The merge's own record, checked before the push: a review at the merged SHA, a merge test run on record, the branch
@@ -355,12 +410,12 @@ else printf '%s %s %s push\n' "$name" "$tip" "$merged_full" > "$RUNS/merge.unfin
 # branch and its worktree in place, so the same branch can be fixed and merged again.
 verify_log="$RUNS/$name.merge-verify.log"
 if ! "$WS/scripts/verify.sh" --project "$SLUG" --merge "$merged_full" > "$verify_log" 2>&1; then
-  git -C "$PROJECT_PATH" reset --hard ORIG_HEAD -q
+  undo_merge
   rm -f "$RUNS/merge.unfinished"
   restore_allowed
   cat "$verify_log" >&2
   echo "exit 1" >> "$verify_log"
-  die "verify failed for this merge; merge undone. Branch $br and its worktree are untouched. Log: ${verify_log#"$WS/"}"
+  die "verify failed for this merge; merge undone unless its commit is already pushed. Branch $br and its worktree are untouched. Log: ${verify_log#"$WS/"}"
 fi
 echo "exit 0" >> "$verify_log"
 [ -f "$hf" ] && rm -f "$hf" && echo "hold on $name removed (the merge passed it)"

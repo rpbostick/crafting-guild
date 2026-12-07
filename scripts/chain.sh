@@ -55,11 +55,12 @@ ufline=$(unfinished_merge_line "$RUNS" "$PROJECT_PATH" "$PROJECT_BRANCH")
 [ -z "$ufline" ] || stop start "$ufline"
 # grep -c, not grep -q: -q exits at the first match, git dies of SIGPIPE, and pipefail turns a match into a failure
 # (on a long history only, where it re-dispatches a merged step).
-# merged <name> <task>: the newest merge of agent/<name> is newer than the task file's first commit in this workspace
-# (or its mtime if untracked). A reused name with a new task is a new step, not one skipped as merged.
+# merged <name> <task>: the newest merge of agent/<name> or agent/<name>-fix-<n> is newer than the task file's first
+# commit in this workspace (or its mtime if untracked). A fix round lands as agent/<name>-fix-1, so that merge marks
+# the original step done too. A reused name with a new task is a new step, not one skipped as merged.
 merged() {
   local mt tt
-  mt=$(git -C "$PROJECT_PATH" log "$PROJECT_BRANCH" --merges --format='%ct %s' | grep -E " Merge agent/$1([: ]|$)" | head -1 | cut -d' ' -f1 || true)
+  mt=$(git -C "$PROJECT_PATH" log "$PROJECT_BRANCH" --merges --format='%ct %s' | grep -E " Merge agent/$1(-fix-[0-9]+)?([: ]|$)" | head -1 | cut -d' ' -f1 || true)
   [ -n "$mt" ] || return 1
   tt=$(git -C "$WS" log --diff-filter=A --format=%ct -- "$2" 2>/dev/null | tail -1); [ -n "$tt" ] || tt=$(stat -c %Y "$2" 2>/dev/null || echo 0)
   [ "$mt" -gt "$tt" ]
@@ -77,6 +78,8 @@ max_fix="${WS_CHAIN_FIX_ROUNDS:-1}"
 # A broken setup (a missing tool, an old Claude Code, a bad conf) would fail hours in; find out now.
 if ! doc=$("$WS/scripts/doctor.sh" --project "$SLUG" 2>&1); then
   printf '%s\n' "$doc" | grep -A1 '^FAIL' | tee -a "$tee_to"
+  # A doctor exit with no FAIL line is the silent disk check: print the tail so the stop names its reason.
+  printf '%s\n' "$doc" | grep -q '^FAIL' || printf '%s\n' "$doc" | tail -n 5 | tee -a "$tee_to"
   stop setup "ws doctor found a required check failing; fix it and run the chain again"
 fi
 mapfile -t steps < <(grep -vE '^[[:space:]]*(#|$)' "$queue")

@@ -55,8 +55,12 @@ export default Plugin.define({
     // Deliberate: a headless builder sets WS_RUN_EVENTS and its reply is a result document, not an orchestrator reply.
     if (process.env.WS_RUN_EVENTS) return;
     const options = ctx.options ?? {};
-    const directory = options.directory ?? ctx.location?.directory ?? process.cwd();
-    const slug = readSlug(directory, options.slug);
+    // A chat session runs in the chat folder; its replies still belong with the workspace's runs, under runs/chat.
+    const chat = (process.env.WS_CHAT_DIR ?? "").trim() !== "";
+    const directory = chat
+      ? (process.env.WS_CHAT_WORKSPACE ?? "").trim() || process.cwd()
+      : options.directory ?? ctx.location?.directory ?? process.cwd();
+    const slug = chat ? "chat" : readSlug(directory, options.slug);
     // A slug becomes a path component; anything else is a broken selection, not a project to write under.
     if (!/^[A-Za-z0-9._-]+$/.test(slug)) {
       if (slug) console.error(`reply-log: project '${slug}' is not a usable slug; the reply was not saved`);

@@ -6,7 +6,12 @@
 # Usage: bench.sh [--project slug] add <name>...
 #        bench.sh run <slug> --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode]
 #                     [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...]
+#        bench.sh score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE]
+#                     [--task NAME] [--arm LABEL] [--trial N] [--base REF]
 #        bench.sh report [--baseline <label>|recorded] [--runs DIR] <slug>...
+# A research run has no merged tests; bench score reads its events, audit manifest (TSV or Markdown table), sources
+# index and workbook dump (xlsx or xlsx_dump text) and writes the four research columns on its row, with n/a and the
+# reason for a file it does not have. Its review is a ws review-doc record when one is on file.
 # --plain replays every run through dispatch --plain: no result schema, no checked claims and (unless --review says
 # otherwise) no review, so an arm measures the model with the harness's result contract and gate removed. The grants,
 # deny list, budget, wall-clock timeout, memory cap and evidence runner stay what every other arm gets.
@@ -21,6 +26,8 @@
 # same instructions after the workspace has moved on.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
+# bench.py prices a cost-0 row from its token classes, so it reads the same table and store ws spend is given.
+export WS_ALLOWANCE_PRICES WS_ALLOWANCE_DB
 PY="$WS/scripts/bench.py"
 # The repo whose history holds the task files as dispatched: this workspace (the selftest points it at a scratch repo).
 HIST="${WS_TASK_HISTORY:-$WS}"
@@ -51,7 +58,8 @@ first_record() {
 # The dispatch flags a queue gave <name> (gate dropped), shell-quoted on one line.
 queue_flags() {
   local q line x flags=""; local -a qf
-  for q in "$WS/plans/$SLUG"/*.queue; do
+  # The archive first, so a live queue still wins a step name that appears in both.
+  for q in "$WS/plans/$SLUG"/archive/*.queue "$WS/plans/$SLUG"/*.queue; do
     [ -f "$q" ] || continue
     line=$(awk -v n="$1" '$1==n' "$q" | tail -1); [ -n "$line" ] || continue
     set -f; eval "qf=( $line )"; set +f; flags=""
@@ -207,7 +215,9 @@ start_run() {
   wait_for_merges
   run_flags
   wait_for_allowance "$(replay_model "${fl[@]}")" || return 1
-  "$WS/scripts/dispatch.sh" --project "$SLUG" "${fl[@]}" ${plain_flag:+"$plain_flag"} --budget "$budget" --base "$base" --instructions "$dir" "$run" "$WS/plans/$SLUG/bench/$task.md" >> "$log" 2>&1 \
+  # The corpus holds each task as first dispatched, so an entry that was ungranted then must not drop the arm now:
+  # replaying it is the deliberate exception dispatch's --allow-refused records.
+  "$WS/scripts/dispatch.sh" --project "$SLUG" "${fl[@]}" ${plain_flag:+"$plain_flag"} --budget "$budget" --base "$base" --instructions "$dir" --allow-refused "a replay of the task as first dispatched" "$run" "$WS/plans/$SLUG/bench/$task.md" >> "$log" 2>&1 \
     || { echo "bench: dispatch of $run failed; see runs/$SLUG/bench/logs/$run.log"; return 1; }
 }
 
@@ -300,6 +310,11 @@ run_one() { # <task> <arm> <trial>
   if "$WS/scripts/merge.sh" --project "$SLUG" --test-only "$run" >> "$log" 2>&1; then tests=pass; else tests=fail; fi
   python3 "$PY" runs-finish "$TSV" "$run" "$tests" "$RUNS/$run.result.txt" "$review" "$RUNS/$run.jsonl" "$WS/plans/$SLUG/bench/$task.md" "$teeth" || return 1
   keep_evidence
+  # A research run leaves its audit manifest (and often a workbook dump) in .ws-evidence, which is now beside the
+  # row; score it there. A code run has neither, so its research columns stay empty rather than reading as zeros.
+  if [ -f "$BENCH/evidence/$run/claims.tsv" ] || [ -f "$BENCH/evidence/$run/audit-manifest.tsv" ]; then
+    bench_score "$SLUG" "$run" >> "$log" 2>&1 || true
+  fi
   # Which judge graded the run, kept with its evidence so the judge can be named after the fact: the --review value,
   # the reason a run went unreviewed, and the agent review.sh actually used (it prints that line into the log). A plain
   # run with no --review was left unreviewed by --plain, not by --review none.
@@ -634,6 +649,55 @@ bench_review() {
   return 0
 }
 
+bench_score() {
+  local slug="" run="" events="" manifest="" sources="" workbook="" review=""
+  local task="" arm="research" trial="1" base="-"
+  while [ $# -gt 0 ]; do case "$1" in
+    --events) events="${2:?--events needs a file}"; shift 2 ;;
+    --manifest) manifest="${2:?--manifest needs a file}"; shift 2 ;;
+    --sources) sources="${2:?--sources needs a file}"; shift 2 ;;
+    --workbook) workbook="${2:?--workbook needs a file}"; shift 2 ;;
+    --review) review="${2:?--review needs a file}"; shift 2 ;;
+    --task) task="${2:?--task needs a name}"; shift 2 ;;
+    --arm) arm="${2:?--arm needs a label}"; shift 2 ;;
+    --trial) trial="${2:?--trial needs a whole number}"; shift 2 ;;
+    --base) base="${2:?--base needs a ref}"; shift 2 ;;
+    -*) die "unknown flag $1" ;;
+    *) if [ -z "$slug" ]; then slug="$1"; elif [ -z "$run" ]; then run="$1"; else die "score takes one slug and one run"; fi; shift ;;
+  esac; done
+  [ -n "$slug" ] && [ -n "$run" ] \
+    || die "usage: ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE] [--task NAME] [--arm LABEL] [--trial N] [--base REF]"
+  load_project "$slug"
+  local tsv="$RUNS/bench/runs.tsv" evidence="$RUNS/bench/evidence/$run"
+  mkdir -p "$RUNS/bench"
+  # A research run scores even when no replay recorded it: the row is added under the arm "research" unless --task,
+  # --arm, --trial or --base say otherwise. An existing row keeps the fields it was recorded with.
+  if [ ! -f "$tsv" ] || ! awk -F'\t' -v run="$run" 'NR > 1 && $1 == run { found = 1 } END { exit !found }' "$tsv"; then
+    python3 "$PY" runs-start "$tsv" "$run" "${task:-$run}" "$arm" "$trial" "$base" || exit 1
+  fi
+  local ev="${events:-$RUNS/$run.jsonl}" man="$manifest" src="$sources" wb="$workbook" rev="$review"
+  if [ -z "$manifest" ]; then
+    if [ -f "$evidence/claims.tsv" ]; then man="$evidence/claims.tsv"
+    elif [ -f "$evidence/claims.md" ]; then man="$evidence/claims.md"
+    elif [ -f "$evidence/audit-manifest.tsv" ]; then man="$evidence/audit-manifest.tsv"
+    elif [ -f "$evidence/audit-manifest.md" ]; then man="$evidence/audit-manifest.md"
+    else man="-"; fi
+  fi
+  if [ -z "$sources" ]; then
+    if [ -f "$evidence/sources.tsv" ]; then src="$evidence/sources.tsv"; else src="-"; fi
+  fi
+  if [ -z "$workbook" ]; then
+    if [ -f "$evidence/workbook.tsv" ]; then wb="$evidence/workbook.tsv"
+    elif [ -f "$evidence/workbook-dump.tsv" ]; then wb="$evidence/workbook-dump.tsv"
+    elif [ -f "$evidence/workbook.xlsx" ]; then wb="$evidence/workbook.xlsx"
+    else wb="-"; fi
+  fi
+  if [ -z "$review" ]; then
+    if [ -f "$evidence/review-doc.json" ]; then rev="$evidence/review-doc.json"; else rev="-"; fi
+  fi
+  python3 "$PY" score "$tsv" "$run" "$ev" "$man" "$src" "$wb" "$rev"
+}
+
 bench_report() {
   local -a args=() base=()
   local runs_root=""
@@ -659,6 +723,7 @@ case "$sub" in
   add) bench_add "$@" ;;
   run) bench_run "$@" ;;
   review) bench_review "$@" ;;
+  score) bench_score "$@" ;;
   report) bench_report "$@" ;;
-  *) die "usage: ws bench add <name>... | ws bench run <slug> --arm L=<ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...] | ws bench review <slug> [--arm L] [--limit N] [--dry-run] [runs...] | ws bench report [--baseline L|recorded] [--runs DIR] <slug>..." ;;
+  *) die "usage: ws bench add <name>... | ws bench run <slug> --arm L=<ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...] | ws bench review <slug> [--arm L] [--limit N] [--dry-run] [runs...] | ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE] [--task NAME] [--arm LABEL] [--trial N] [--base REF] | ws bench report [--baseline L|recorded] [--runs DIR] <slug>..." ;;
 esac

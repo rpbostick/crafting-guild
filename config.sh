@@ -17,13 +17,22 @@ WS_CLAUDE_BUDGET="$WS_REVIEW_BUDGET"   # dollars, for one delegated Claude job (
 # An installation sets it in config.local.sh; ws claude --spent prints today's total and the room left.
 WS_CLAUDE_DAY_CAP="${WS_CLAUDE_DAY_CAP-}"
 WS_DEFAULT_TIMEOUT="120m"       # wall-clock cap for a builder run (timeout(1) form)
-WS_LIGHT_TIMEOUT="45m"          # cap for a task marked 'Track: light'
-WS_BUILDER_MEM="4G"             # memory cap for a builder and everything it runs (systemd MemoryMax); empty = no cap
+WS_LIGHT_TIMEOUT="90m"          # cap for a task marked 'Track: light'; a light task that runs the suite spent its 45 m and lost uncommitted work once
+WS_BUILDER_MEM="6G"             # hard cap for a builder and everything it runs (systemd MemoryMax); empty = no cap
+WS_BUILDER_MEM_HIGH="4G"        # soft cap: past it the kernel throttles and reclaims instead of killing the run; empty = none
+WS_BUILDER_SWAP_MAX="1G"        # swap a builder may use between the two caps; a transient spike pages out, not the run
+# Tokens at which an OpenCode builder's own compaction runs; empty = the client's default, no change. The client's
+# compaction.buffer is the room kept free below the model's context window, not the threshold itself, so dispatch
+# writes window - cap. The window is the builder model's context window (DeepSeek V4.1 Flash is 1,000,000 tokens);
+# set it beside the cap when --model changes the model. Claude builders do not use either setting.
+WS_BUILDER_CONTEXT_CAP="${WS_BUILDER_CONTEXT_CAP-}"
+WS_BUILDER_CONTEXT_WINDOW="${WS_BUILDER_CONTEXT_WINDOW:-1000000}"
 WS_RUN_KILL_GRACE="${WS_RUN_KILL_GRACE:-15}"  # seconds a finished builder run's leftover processes get after SIGTERM before SIGKILL
 WS_SERVE_MEM="3G"               # memory cap for a `ws serve` preview and everything it starts; empty = no cap
 WS_DISK_FLOOR_GB="${WS_DISK_FLOOR_GB-10}"  # free GB on the filesystem holding the workspace, or the selected project's checkout, under which ws doctor warns and cold start prints the same line; a warning, not a failure
 WS_OC_PORT="${WS_OC_PORT:-4096}"                     # ws oc starts the session's server on the first free port from here up (runs/<slug>/oc.port)
-WS_WAKE_URL="${WS_WAKE_URL:-}"                        # the server ws wake sends to: --url, else this when set, else on 2.x the shared service's own url (scripts/lib.sh wake_url), else http://127.0.0.1:<runs/<slug>/oc.port>, else http://127.0.0.1:4096
+WS_OC_SERVER_WAIT="${WS_OC_SERVER_WAIT:-30}"         # seconds a launch waits for the session's own server to answer /api/config before the shared-service fallback
+WS_WAKE_URL="${WS_WAKE_URL:-}"                        # the server ws wake sends to: --url, else this when set, else on 2.x the session's own url when runs/<slug>/oc.password exists (scripts/lib.sh wake_url), else the shared service's own url, else http://127.0.0.1:<runs/<slug>/oc.port>, else http://127.0.0.1:4096
 WS_WAKE_TIMEOUT="${WS_WAKE_TIMEOUT:-900}"             # seconds ws wake waits for the session's first event before it records a failure
 WS_WAKE_ATTEMPTS="${WS_WAKE_ATTEMPTS:-3}"             # delivery attempts for one wake before it gives up (a timeout is not retried)
 WS_WAKE_RETRY_DELAY="${WS_WAKE_RETRY_DELAY:-20}"       # seconds between those attempts
@@ -36,6 +45,7 @@ WS_BENCH_AUTOSTART="${WS_BENCH_AUTOSTART-0}"   # ws autostart: 1 resumes the ben
 WS_BENCH_AUTOSTART_CMD="${WS_BENCH_AUTOSTART_CMD-}"   # the bench command file ws-bench.service runs (relative to the workspace or absolute)
 WS_BROWSER_CMD="firefox --new-tab"   # ws serve prints "open it: <this> <url>"; empty = print nothing
 WS_SUITE_WARN_S="300"           # ws merge warns when the project's suite takes longer than this many seconds
+WS_WATCH_QUEUE_MAX_AGE="${WS_WATCH_QUEUE_MAX_AGE-6h}"  # ws watch: a task file older than this is a stale dispatch, hidden from Queued and counted as such (a window such as 6h, 30m or 1d)
 # `ws evidence prune` deletes a non-text file over this size in an archive too; a log, .txt, .tsv, .json or .md is
 # never bulk whatever its size.
 WS_EVIDENCE_MAX_MB="${WS_EVIDENCE_MAX_MB-25}"  # MB: ws merge skips any single file larger in a builder's .ws-evidence/, besides dependency, cache and model-weight folders and archive types (--keep-evidence-all copies them; a task that needs a render commits it)
@@ -54,14 +64,15 @@ WS_REVIEW_MODEL="fable"         # reviewer model alias; empty = default
 WS_REVIEW_MODEL_LIGHT="opus"    # reviewer for a branch whose task is marked `Track: light`; empty = WS_REVIEW_MODEL
 WS_REVIEW_AGENT="${WS_REVIEW_AGENT:-}"  # what runs a review: empty = whichever client is installed (with only opencode installed every review runs there, no Claude CLI needed; the changed files decide when both are: docs-only on opencode, anything else on claude); "claude" or "opencode" forces it; ws review --agent overrides
 WS_EFFORT=""                    # builder effort: Claude's low|medium|high|xhigh|max, or an OpenCode model variant
-                                # (`opencode models <provider> --verbose`); empty = default. Applies to both agents:
-                                # a model without that variant refuses the dispatch rather than dropping the setting.
+                                # (1.x: `--variant`, checked with `opencode models <provider> --verbose`; 2.x: `-m provider/model#variant`, so `opencode models` takes no provider and has no `--verbose`); empty = default.
+                                # On 1.x a model without that variant refuses the dispatch; on 2.x the variant is part of the model reference and an unknown variant is not probed.
 WS_AGENT="${WS_AGENT:-claude}"  # what runs a builder: "claude" (claude -p, needs the Claude CLI) or "opencode" (scripts/opencode-builder.sh); an OpenCode-only install sets opencode; ws dispatch --agent overrides
 # OpenCode builder shell commands run in scripts/ws-sandbox-shell.sh (bubblewrap: home masked, no network) when
 # this is "bwrap"; empty (off) leaves the generated OpenCode config as it was. Claude builders are out of scope.
 WS_SANDBOX="${WS_SANDBOX-}"
 WS_OPENCODE_MODEL="opencode-go/deepseek-v4.1-flash"   # builder model for --agent opencode (provider/model); --model overrides
-WS_MIN_OPENCODE="1.19.1"        # oldest OpenCode whose SDK/plugin API the launchers use: the parity probe's server json_schema output and the plugins' hooks
+WS_MIN_OPENCODE="2.4.5"        # oldest OpenCode whose SDK/plugin API the launchers use: the parity probe's server json_schema output and the plugins' hooks
+WS_OPENCODE_BIN="${WS_OPENCODE_BIN-}"     # OpenCode binary a builder, review, ask or wake run uses; empty = `opencode` from PATH. An explicit path that does not resolve fails the run instead of falling back to another client.
 WS_OPENCODE_LINE="${WS_OPENCODE_LINE-}"   # 1 or 2, or empty to read the major from `opencode --version` in scripts/lib.sh; selects lessons/opencode-<line>.md and the line docs
 WS_ASK_MODEL="${WS_ASK_MODEL-}"   # provider/model for ws ask research jobs; empty = the builder model (WS_OPENCODE_MODEL), resolved in scripts/ask.sh
 WS_ASK_BUDGET="${WS_ASK_BUDGET:-0.50}"              # dollars, for one ws ask research job
@@ -74,9 +85,10 @@ WS_ORCHESTRATOR_OPENCODE="${WS_ORCHESTRATOR_OPENCODE-}"   # slugs (space-separat
 WS_REVIEW_SHADOW_MODEL="${WS_REVIEW_SHADOW_MODEL:-$WS_OPENCODE_MODEL}"   # provider/model for a shadow review
 WS_REVIEW_SHADOW_BUDGET="${WS_REVIEW_SHADOW_BUDGET:-$WS_REVIEW_BUDGET}"   # dollars, for one shadow review
 WS_REVIEW_MEM="${WS_REVIEW_MEM:-3G}"   # memory cap for a shadow review and everything it starts (systemd MemoryMax); empty = none
-# OpenCode Go limits, one per model and window: <provider/model>=<5h>,<7d>,<30d> in dollars, space-separated. From
-# opencode.ai/docs/go: 20%, 50% and 100% of a model's monthly dollars (Flash $100, Pro $15). ws allowance reads them.
-WS_ALLOWANCE_LIMITS="${WS_ALLOWANCE_LIMITS-opencode-go/deepseek-v4.1-flash=20,50,100 opencode-go/deepseek-v4-pro=3,7.5,15}"
+# Example OpenCode Go limits, one per model and window: <provider/model>=<5h>,<7d>,<30d> in dollars, space-separated.
+# This is an example (20%, 50% and 100% of a $200 monthly Flash limit), not the live plan: config.local.sh overrides
+# it with the current plan's rows. ws allowance reads them.
+WS_ALLOWANCE_LIMITS="${WS_ALLOWANCE_LIMITS-opencode-go/deepseek-v4.1-flash=40,100,200}"
 # Prices for the messages OpenCode stores with cost 0: <provider/model>=<input>,<output>,<cache read>,<cache write>,
 # <reasoning> in USD per 1M tokens, space-separated. Fitted 2026-11-24 on the client's own priced messages: a
 # least-squares fit over the token classes reproduces each priced message's stored cost with a median absolute error
@@ -87,6 +99,8 @@ WS_ALLOWANCE_PRICES="${WS_ALLOWANCE_PRICES-opencode-go/deepseek-v4.1-flash=0.15,
 WS_ALLOWANCE_HOLD="${WS_ALLOWANCE_HOLD-80}"   # percent of the summed window total past which ws bench run waits, ws review-compare stops and shadow reviews are skipped; chains, dispatches and sessions only warn
 WS_ALLOWANCE_STARTS="${WS_ALLOWANCE_STARTS-}"   # <5h-epoch>,<7d-epoch>,<30d-epoch> from the Go Console; empty = rolling windows
 WS_ALLOWANCE_DB="${WS_ALLOWANCE_DB-$HOME/.local/share/opencode/opencode.db}"   # OpenCode's database, read-only; empty = the meter is off and nothing is held
+WS_SESSION_DB="${WS_SESSION_DB-$HOME/.local/share/opencode/opencode.db}"   # OpenCode's session store, read-only; cold start names the other live sessions from it
+WS_SESSION_ACTIVE_MIN="${WS_SESSION_ACTIVE_MIN-30}"   # a session counts as live while its last update is at most this many minutes old
 WS_WEB_MAX_MB="${WS_WEB_MAX_MB:-20}"  # ws web refuses a file larger than this many MB (the environment may set it for one call)
 WS_LESSONS_CAP="40"            # cold-start warns when a lessons/ file (shared or .local.md) passes this many lines
 # Days between maintenance reports. When runs/maintenance.last is older than this, cold-start --brief and ws brief

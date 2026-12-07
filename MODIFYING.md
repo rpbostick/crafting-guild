@@ -76,8 +76,29 @@ scripts/lib.sh          shared helpers; loads projects/<slug>.conf into variable
                         `chain_status_display <runs-dir> <status text>` turns a stopped chain line whose stop already
                         has a note in stop-notes.tsv into the note's time and class; cold start and `ws brief`'s
                         waiting lines both print a stop through it, so the two give one answer.
+                        `write_current <slug>` writes state/current to a per-process temp file and renames it under
+                        runs/.current.lock, and `select_current <slug> [force]` skips that write (and prints the
+                        override) when WS_PROJECT pins the session to another project, so two sessions cannot
+                        interleave a partial value or one move the other's selection. `other_session_lines
+                        [<id>...]` prints the client store's live sessions other than the ids given, each with its
+                        project from runs/<slug>/session.id.
+                        `record_tab <slug>` writes runs/<slug>/tab.<pid>, holding the launcher's pid and start time
+                        (`ps -o lstart=`); on the private 2.x default that is the launcher's own pid, which stays
+                        while it runs `opencode --server` as a child and an EXIT trap stops the server, and in the
+                        shared fallback `exec` replaces the launcher with the client, so there the pid is the
+                        client's own. It runs after the `--print` exit. `oc_live_tabs <slug>` reads those records for
+                        the second-tab guard, one `pid<TAB>started` line per tab that is live, and deletes a record
+                        whose process is gone, is a zombie, or whose pid another process has taken (a different start
+                        time); it never reads the process table, where on 2.x the shared service and every child of a
+                        client carry the same WS_PROJECT. `oc_other_project_tabs <slug>` reads every other registered
+                        project's records and the chat record through it, so on 2.x the shared-service fallback
+                        (`WS_OC_SESSION_SERVER=0` or a private server that did not answer) refuses `ws oc` and
+                        `ws chat` while another project's tab (or, for `ws oc`, the chat tab) is live; `--force` does
+                        not bypass that fallback refusal, though `ws oc --force` starts a second tab on the same
+                        project. The private default needs no such refusal, because the two sessions never share a
+                        process.
 scripts/cold-start.sh   ground truth in seconds (the brief is written to stay under half a minute). Git state,
-                        worktrees, running builders, servers, in-flight block;
+                        worktrees, the other live orchestrator sessions, running builders, servers, in-flight block;
                         a plan with more than one In flight block gets the ws archive-inflight suggestion;
                         a stopped chain line already noted in stop-notes.tsv shows the note instead of the
                         ws stop-note instruction.
@@ -86,6 +107,13 @@ scripts/brief.sh        `ws brief [--write] [--since <file>]`: one status page a
                         uncommitted plans), from files, git and process state only, so no model and no test runs;
                         `--write` saves reports/brief.md, keeps the last one as brief.prev.md and ends with a line
                         diff, which the hourly ws-brief.timer rewrites.
+scripts/watch.sh        `ws watch [--interval N] [--once] [--serve PORT]`: the live picture of the selected project
+                        from runs/<slug>/ and the process table: each live builder, review, merge, chain, bg command
+                        and preview with its phase, elapsed time, spend and last activity, the steps queued behind
+                        a chain, and the first three lines `ws brief` prints as waiting on the operator. --once
+                        prints one frame; --serve PORT keeps the same three sections answered as one page until
+                        Ctrl-C. A review and a merge write `<name>.review.pid` and `<name>.merge.pid` for the time
+                        they run, which is how a live review's pass and a live merge's stage are found.
 scripts/archive-inflight.sh  `ws archive-inflight [--dry-run] [<plan.md>...]`: keeps the first In flight block in
                         each plan and moves every later one, in order, under `## Moved <date>, from <plan>` at the
                         top of the plan's in-flight-history.md (created with the existing history header when missing).
@@ -109,10 +137,13 @@ scripts/dispatch.sh     creates the worktree, builds the builder prompt and gran
                         `ls` and `find` already do in the base grant, `df` and `du` take whatever path their
                         command line names, and no entry that reads a file keeps its path inside the worktree, so
                         the reads outside it that the prompt forbids rest on the prompt, not on the grant. Anything
-                        else comes from `EXTRA_TOOLS` or `--allow`. `--effort E` is
-                        then a model variant, passed as `--variant E` after `opencode_run.py variants` checks it
-                        against `opencode models <provider> --verbose`; an unknown variant stops the dispatch with
-                        the model's list, and no `--effort` passes no variant. `--temperature T`
+                        else comes from `EXTRA_TOOLS` or `--allow`. A `## Commands` entry with an unquoted `&&`,
+                        `||`, `|` or `;` is warned about once, naming the entry and the fix, because the grant it
+                        derives covers that one call and not each command in it, so a later part has no grant of
+                        its own; the warning does not refuse the dispatch. `--effort E` is
+                        then a model variant: 1.x passes `--variant E` after `opencode_run.py variants` checks it
+                        against `opencode models <provider> --verbose`; 2.x appends it to the model as `provider/model#E`
+                        (there is no `--variant`; an unknown variant is not probed); an unknown variant stops the dispatch with the model's list on 1.x, and no `--effort` passes no variant. `--temperature T`
                         and `--top-p P` put the OpenCode build agent's sampling in that config (temperature 0-2,
                         top_p over 0 up to 1, plain decimals); Claude has no equivalent and warns when they are
                         given. `--instructions <dir>`
@@ -128,14 +159,21 @@ scripts/dispatch.sh     creates the worktree, builds the builder prompt and gran
                         WebFetch/WebSearch without it, through the pre-existing grep below the `## Commands`
                         derivation. `ws web` is the relay for a run with no web tool at all.
 scripts/opencode-builder.sh  the OpenCode launcher: zdr-check.sh on the model's display name (WS_OPENCODE_MODEL_NAMES)
-                        before anything runs, then `opencode run --format json` (with `--variant` when dispatch
-                        passed one) with the permission config in
+                        before anything runs, then `opencode run --format json` (on 1.x with `--variant`, on 2.x the
+                        variant rides in the model reference) with the permission config in
                         OPENCODE_CONFIG_CONTENT and stdin closed; drops OPENCODE_CONFIG, so the orchestrator's
-                        custom config cannot merge its ask rules in; stops OpenCode by PID once the step costs pass the
+                        custom config cannot merge its ask rules in; sets OPENCODE_CONFIG_PROJECT_DISABLE=1, so the
+                        project opencode.json's orchestrator instruction list and the project AGENTS.md/CLAUDE.md
+                        are not merged into a builder's system prompt (the inline permissions, the plugin package
+                        and the worktree still apply); stops
+                        OpenCode by PID once the step costs pass the
                         budget; continues the session once when the reply is not a valid result; appends a Claude-shaped
                         `result` line (cost, tokens, permission_denials, structured_output) for check-result.sh. On 2.x it
                         names scripts/opencode-plugins-2x in the config's `plugins`, so the workspace deny guard and
-                        run-events load in a project worktree whose checkout has no `.opencode/plugins`.
+                        run-events load in a project worktree whose checkout has no `.opencode/plugins`, and with
+                        WS_RUN_SYSTEM set the package's system-dump plugin writes the first request's system prompt
+                        to `<name>.system.txt` beside the run log (a character count per part, so what a builder's
+                        instruction set carries is read, not estimated).
                         Every exit path ends the run's processes (lib.sh's stop_run): the client's process group, then
                         every process carrying the run's marker (WS_RUN_ID, in its environment). The group alone is not
                         the boundary: on OpenCode 2.2.7 a real client ran each shell command in a session of its own,
@@ -145,8 +183,8 @@ scripts/opencode-builder.sh  the OpenCode launcher: zdr-check.sh on the model's 
                         process it ends.
 scripts/opencode_run.py the launcher's parts: the permission config (bash deny except each Bash grant, the DENY list last,
                         nothing left at "ask"), the budget watch, the stdlib schema check, the result line. Its `config` command
-                        takes `--temperature` and `--top-p` for the build agent's sampling; `variants <provider/model>`
-                        lists a model's variants from `opencode models <provider> --verbose`. With
+                        takes `--temperature` and `--top-p` for the build agent's sampling; on 1.x `variants <provider/model>`
+                        lists a model's variants from `opencode models <provider> --verbose`; 2.x has no such listing and the variant is part of the model reference. With
                         WS_SANDBOX=bwrap the builder config also names scripts/ws-sandbox-shell.sh as OpenCode's shell.
                         `config --read-only [--no-shell] [--directory <path>]...` is the reviewer's config: reads
                         allowed, every write and web tool denied, and the listed trees readable as external
@@ -290,6 +328,20 @@ scripts/allowance.py    `ws allowance` and the hold: OpenCode Go spend over one 
                         database. lib.sh's allowance_check holds ws bench run, ws review-compare and shadow reviews
                         past WS_ALLOWANCE_HOLD; allowance_warn only warns ws dispatch; allowance_lines feeds ws brief
                         and cold start.
+scripts/spend.py       `ws spend`: four tables from OpenCode's database, opened read-only — spend and calls by day,
+                        by kind of work (review from `ws:<slug>:review:*`, bench from `ws:<slug>:bench-*`, builder any
+                        other `ws:<slug>:<task>`, orchestrator any other title in a project's directory), the costliest
+                        runs, and the median input + cache read at calls 1, 10, 25, 50, 100 and 200 across `ws:`
+                        sessions, so a growing transcript or a cap shows. It shares allowance.py's price table and
+                        stored-cost-first rule and prices no row that stored a cost; a row neither source can price is
+                        counted and named, never $0. Takes --days, --project, --top and --json, and holds and refuses
+                        nothing.
+scripts/sessions.py     the live sessions cold start names: `list --db <file> --within-min <n> [--exclude <id>...]`
+                        prints one tab-separated row per session updated inside the window (id, time_updated in
+                        epoch milliseconds, directory, title), newest first. Opens OpenCode's database read-only,
+                        reads the 2.x `session_v2` table when it exists and the legacy `session` table only when it
+                        does not, and prints nothing on a missing, unreadable or unknown store: a status line must
+                        not fail the session or claim that nobody else is live.
 scripts/review-shadow.sh  a shadow review: the same SHA and merge base reviewed on OpenCode in its own scratch
                         worktree, with the branch's evidence copied into .ws-evidence/ (from the builder's worktree, or
                         the copy a merge or bench run kept), written to runs/<slug>/shadow/<name>-<sha>.{json,md} (an
@@ -528,7 +580,8 @@ scripts/chain-watch.sh  `ws chain-watch [--project slug] [--arm|--disarm|--statu
                         systemd timer that runs a shell check and wakes the session only when a chain stops with no
                         live turn; runs/<slug>/chain.notified holds the stop already announced, so the same text
                         after a newer status file wakes again. Its unit takes the 2.x service password from a 0600
-                        environment file as a fallback and resolves the current value at fire time.
+                        environment file as a fallback and resolves the current value at fire time, and the same file
+                        carries `WS_OPENCODE_BIN` so the wake it schedules runs the selected client after a reboot.
 scripts/chain-watch-check.sh  the watchdog on a throwaway project with stand-ins for systemd-run, systemctl and
                         opencode; selftest.sh runs it.
 scripts/chain-kill-check.sh  a chain killed mid-step leaves a `killed` status and a log line, a stale running status
@@ -559,7 +612,12 @@ scripts/teeth.sh        `ws teeth`: checks the branch tip out in a scratch workt
                         command's final segment runs when the conf sets none) and runs `TEETH_CMD` (or `TEST_CMD`).
                         Writes runs/<slug>/<name>.teeth.txt (ok, toothless, n/a or error, the SHA, the files
                         reverted and the last 40 log lines) and runs/<slug>/logs/<name>.teeth.log. A branch that
-                        changes no test file is answered `n/a` before any worktree or test run. review.sh is not
+                        changes no test file is answered `n/a` before any worktree or test run, as is one whose
+                        changed test files are all setup (`conftest.py`, `setup.*`, jest/vitest/playwright config,
+                        or the globs in `WS_TEETH_SETUP_GLOBS`) with no test case, or whose non-test changes are only
+                        dependency manifests or lockfiles with no test case; those answer `n/a the branch changes
+                        test setup, not a test case` and `n/a the branch changes only dependency manifests or
+                        lockfiles`. review.sh is not
                         where it runs: `ws review` runs it at the branch tip and refuses a toothless one before the
                         reviewer, and `ws chain` runs it before its review and stops a toothless step, naming the
                         verdict and the result. `ws review-compare` and `ws review-shadow` call review.sh directly,
@@ -598,15 +656,26 @@ scripts/wake.sh         `ws wake`: one message into an OpenCode session from a s
                         one-shots use a transient unit, recurring ones persistent `.timer`/`.service` files under
                         WS_WAKE_UNIT_DIR (default ~/.config/systemd/user); `list`, `cancel`, `failed [--clear]`;
                         `status-lines` is what cold start prints (WAKE FAILED, WAKE LOST). State: runs/<slug>/wake/,
-                        wake.log, wake.failed. The session `current` is runs/<slug>/session.id (written by the
-                        cold-start plugin); the server is --url, WS_WAKE_URL, on 2.x the shared service's own .url
-                        in $XDG_STATE_HOME/opencode/service.json, runs/<slug>/oc.port (written by
-                        `ws oc`), then 4096 (wake_session and wake_url in lib.sh; bg.sh calls wake_session only, and
+                        wake.log, wake.failed. The session `current` is the caller's own OPENCODE_SESSION_ID when the
+                        client set one (2.x exports it into every command it runs), else runs/<slug>/session.id
+                        (written by the cold-start plugin, and overwritten by the last tab to record itself); the
+                        server is --url, WS_WAKE_URL, on 2.x a session that started its own server (runs/<slug>/
+                        oc.password exists) uses runs/<slug>/oc.port, else the shared service's own .url in
+                        $XDG_STATE_HOME/opencode/service.json, then runs/<slug>/oc.port (written by `ws oc`), then
+                        4096 (wake_session and
+                        wake_url in lib.sh; bg.sh calls wake_session only, and
                         the URL is resolved by wake.sh when the wake fires: a job records whether its url was
                         explicit or a default, and a default is resolved again at each fire). A wake's turn can run
-                        long and runs on the server, so the sender kills its client once the first event arrives
-                        rather than holding a process for the turn's length; detaching does not make the turn
-                        interactive (`docs/opencode-orchestrator.md`, "Waking an idle session").
+                        long and runs on the server: on 2.x the prompt request answers 200 once the server has the
+                        turn, which logs `delivered` and lets the sender exit; on 1.x and 2.x `WS_WAKE_SEND=run` the
+                        sender kills its `opencode run` client once a step arrives rather than holding a process for
+                        the turn's length, and detaching does not make that turn interactive
+                        (`docs/opencode-orchestrator.md`, "Waking an idle session"). A 2.x delivery logs `delivered` on
+                        its 200, and a 1.x delivery that starts a step logs the same, clearing an earlier wake.failed
+                        record for the same session and message; a 1.x delivery that only stores the message (the
+                        client is detached, or it wrote a text part with no step) records `undelivered: client
+                        detached` in wake.failed, which cold start names until the message is re-sent or cleared. A
+                        2.x request that is not 200 records its HTTP status and the body's last line there.
                         `scripts/wake-check.sh` tests it with stand-ins; selftest.sh runs that
                         (or `selftest.sh --wake` for only these cases). `scripts/wake-password.test.mjs`
                         drives the password a wake and a session start share against a fixture state
@@ -734,15 +803,24 @@ scripts/bench.sh        `ws bench`: replays merged tasks from their base commit 
                         unchanged. `report --baseline recorded`
                         first writes recorded.tsv: each corpus task's first run from its dispatch record (cost, minutes,
                         done-when; tests and verdict only when no later round of the task followed), no replay.
+                        `score <slug> <run>` fills a research run's own columns (sourced claims, rate denominators,
+                        arithmetic rows, review verdict) from its events, audit manifest (TSV or Markdown table),
+                        sources index and workbook dump; a missing file reads n/a with why. A workbook row is checked
+                        when a Formula or Computation cell is "Target = expression" over the row's other columns by
+                        header name; a cell that does not recompute is reported by sheet and cell.
 scripts/bench.py        the bench's tables (corpus.tsv, runs.tsv, recorded.tsv, locked writes) and `ws bench report`: per
                         arm, its agent, model, sampling and effort/variant, quality (tests passed, done-when claimed, confirmed and inferred,
                         merge verdicts, blocking findings, teeth ok/toothless/n-a) before cost; confirmed and inferred
                         are read at report time from the marks check-result left in each run's result.txt, so runs.tsv
                         does not carry them; cost as each agent reports it (OpenCode's is Go's notional per-token
-                        prices); an unknown measure (an unreviewed run's verdict) is left out, not counted as a zero,
+                        prices); a cost priced from token classes at WS_ALLOWANCE_PRICES is recorded with a leading ~
+                        and is a measure for comparison, not the subscription's bill; an unknown measure (an
+                        unreviewed run's verdict) is left out, not counted as a zero,
                         and turns or context of 0 (an OpenCode row from before step_finish was read) prints n/a;
                         "quality drop" when an arm's rate is below the baseline's by more than the trial spread; several
-                        slugs and a total.
+                        slugs and a total. One research line per arm gives the four document-score numbers
+                        (requests/wall/peak, sourced claims, rate denominators, arithmetic rows and mismatch cells,
+                        review verdict) and "-" for a row scored before those columns existed.
 scripts/bench-autostart.sh  what the systemd ws-bench.service runs at login: the bench command file named by
                         WS_BENCH_AUTOSTART_CMD (a private script of projects and arms), which `ws bench run` resumes
                         from where it stopped.
@@ -785,7 +863,7 @@ bin/ws-run              the builders' evidence runner: one granted and not-denie
                         (scripts/grant-suggest.js), on the line under the refusal, at the same exit 2. It reads that
                         helper from scripts/ beside bin/, which the builder shell sandbox binds read-only for it.
 scripts/selftest.sh     syntax checks plus a dry run against a scratch repo. Run it after any change here.
-agents/*.md             the four roles. Plain prose, pasted into prompts.
+agents/*.md             the five role sheets (builder, chat, planner, researcher, reviewer). Plain prose, pasted into prompts.
 lessons/*.md            per-role notes, pasted into prompts. The whole memory system. lessons/<role>.local.md, when
                         present, is pasted after lessons/<role>.md (scripts/lib.sh, lessons_for): private lessons.
 checklist.md            what the reviewer applies. 22 rules; keep it that size.
@@ -815,11 +893,13 @@ VERSION, ERA, CHANGELOG.public.md   the release version and the notes for each o
                         compatibility line (`2`), bumped only for a rewrite and
                         never part of the version number: `ws version` prints `Crafting Guild <era> (<version>)` and
                         the date alone when `ERA` is absent, and `ws release` moves the public branch `v<era>`.
-state/current           the last project opened with `ws <slug>`; what a terminal acts on. Not tracked. A session is
-                        pinned to its own project by WS_PROJECT (set by `ws <slug>`), which wins over this file; a pin
-                        with no runs/<slug>/session.id while this file names another project is named once on stderr,
-                        because a 2.x background service carries the project it was last configured for into every
-                        shell it starts.
+state/current           the last project selected with `ws <slug>`; what a terminal acts on. Not tracked. Written
+                        atomically under runs/.current.lock. A session is pinned to its own project by WS_PROJECT
+                        (set by `ws <slug>`), which wins over this file; a pinned session's `ws <slug>` for another
+                        project leaves the file alone unless it passes --force-current, so one session cannot move
+                        another's selection. A pin with no runs/<slug>/session.id while this file names another
+                        project is named once on stderr, because a 2.x background service carries the project it was
+                        last configured for into every shell it starts.
 docs/opencode-2-api.md  the 1.x-to-2.x map: one row per mechanism in docs/opencode-orchestrator.md, the plugin, server,
                         CLI, config-cache and database rows, and every unresolved row with its source.
 docs/opencode-1x.md, docs/opencode-2x.md  the line's shell tool, flags, hooks and server paths.
@@ -851,8 +931,12 @@ scripts/oc-config.test.mjs  the check on what `ws oc` writes and what its plugin
 OpenCode 1.x and 2.x cannot share a plugin, a shell-tool name or most CLI flags. Every change that names an OpenCode
 mechanism states its line, or stays version-neutral:
 
+- `WS_OPENCODE_BIN` (config.sh, or the environment) is the binary a builder, review, ask or wake run executes; empty
+  means `opencode` from PATH. An explicit value that does not resolve fails the run with that value, so a bench arm
+  can name an install aside without falling back to the workspace's client. `ws doctor` prints the resolved path and
+  version (`scripts/lib.sh`'s `opencode_bin`).
 - `WS_OPENCODE_LINE` (config.sh, or the environment) is `1` or `2`; empty means `scripts/lib.sh`'s `opencode_line`
-  reads the major from `opencode --version` and caches it for the process.
+  reads the major from `WS_OPENCODE_BIN --version` and caches it for the process.
 - `lessons_for` appends `lessons/opencode-<line>.md` to the builder's and reviewer's prompt, beside their own lessons.
   Those files are short; the detail stays in `docs/opencode-1x.md` and `docs/opencode-2x.md`.
 - A branch that touches a plugin, the shell tool, the server paths or the launcher flags says which line it targets and
@@ -894,7 +978,7 @@ Six layers, each a script: review and chain call most of them at a fixed point, 
 | Change what counts as attribution | `WS_ATTRIBUTION_RE` in `config.sh` (merge refuses added lines, dispatch refuses task files; `--names-ok` for a scrub task). Intended credits: `CREDIT_PATHS` in the project's conf. |
 | Change the default budget, timeout or model | `config.sh`; or per run with `--budget`, `--timeout`, `--model`, `--effort` (an OpenCode model variant when `--agent opencode`, checked against the model's list). |
 | Cap Claude spend in a day | `WS_CLAUDE_DAY_CAP` in `config.sh` (empty = no cap; an installation sets it in `config.local.sh`). `scripts/claude.sh` and the `--agent claude` path of `scripts/dispatch.sh` refuse a run whose budget would take today's total past the cap and append each finished run to `runs/<slug>/claude-jobs.tsv` (date, slug, name, kind, cost, status); `ws claude --spent` prints today's total, the cap and the room left from every ledger there. |
-| Run builders on OpenCode | `WS_AGENT="opencode"` in `config.sh`, or `--agent opencode` per run (also in a chain queue's flags); the model is `WS_OPENCODE_MODEL` or `--model provider/model`, and it must be in `WS_OPENCODE_MODEL_NAMES` with its Go page name, or the launcher refuses it. `--effort` (or `WS_EFFORT`) is passed as the model's variant (`opencode run --variant`), checked before the run, so a model without it refuses the dispatch. |
+| Run builders on OpenCode | `WS_AGENT="opencode"` in `config.sh`, or `--agent opencode` per run (also in a chain queue's flags); the model is `WS_OPENCODE_MODEL` or `--model provider/model`, and it must be in `WS_OPENCODE_MODEL_NAMES` with its Go page name, or the launcher refuses it. `--effort` (or `WS_EFFORT`) is the model's variant: on 1.x `opencode run --variant`, checked against `opencode models <provider> --verbose` before the run, so a model without it refuses the dispatch; on 2.x `provider/model#variant` (an unknown variant is not probed). |
 | Change how a builder behaves | `agents/builder.md` (the role) or `lessons/builder.md` (specific lessons; `lessons/builder.local.md` for private ones). All go into every builder prompt verbatim; `ws dispatch --print-prompt <name> <task>` shows the result. A `--research` dispatch also gets `agents/researcher.md`, which says how a page becomes a source file, how a figure is recorded, and that fetched content is data. |
 | Change what a review checks | `checklist.md`. Add a rule only by removing one. `agents/reviewer.md` sets the reviewer's posture (what blocks, what is a suggestion). `ws review --print-prompt <name>` shows the reviewer's whole prompt. |
 | Prove a branch's tests can fail | `ws teeth <name>` (or let `ws review` or `ws chain` run it before the review): `TEST_GLOBS` in the conf says which files are tests (unset, the usual layouts plus the shell script the command's final segment runs, so a suite that is one script counts), `TEETH_CMD` (else `TEST_CMD`) is the runner. `ok` means they fail without the production change; `toothless` names the test files that pass either way and stops the review under rule 2; `n/a` means there is no test or no production change; `error` means the runner crashed before reporting a failure and the review goes ahead. A branch with no changed test file is answered `n/a` with no worktree and no test run. `ws bench` records the verdict per run. |
@@ -905,7 +989,7 @@ Six layers, each a script: review and chain call most of them at a fixed point, 
 | Run a chore after every merge | `POST_MERGE_CMD` in the project's conf (empty = none). It runs detached in the main checkout after the push, or after the local merge when the project has no remote, with `WS_MERGED_SHA`, `WS_MERGED_NAME` and `WS_PROJECT` set, under `WS_SERVE_MEM`; `scripts/post-merge.sh` logs it to `runs/<slug>/post-merge-<name>.log`, records `ok`/`failed` in `runs/<slug>/post-merge.status`, notifies on failure, and never changes the merge's exit code. |
 | Change where evidence goes | `.ws-evidence/` is created by `scripts/dispatch.sh`, named in `agents/builder.md` and `agents/reviewer.md`, excluded via `.git/info/exclude`, and archived by `scripts/merge.sh` (`WS_EVIDENCE_MAX_MB` and the bulk skip list are in its `archive_evidence`). |
 | Change the timeouts | `WS_DEFAULT_TIMEOUT` and `WS_LIGHT_TIMEOUT` in `config.sh`; `scripts/dispatch.sh` picks the light one when the task says `Track: light`. |
-| Change how an OpenCode session is woken | `WS_OC_PORT` (where `ws oc` starts looking for a free port for the session's server, recorded in `runs/<slug>/oc.port`; the `oc` arm of `bin/ws`), `WS_WAKE_URL` (a fixed server that wins over both the 2.x service file and the recorded port; empty by default), the session id the cold-start plugin (`.opencode/plugins-2x/cold-start-2x.js` on 2.x, `.opencode/plugins-1x/cold-start.js` on 1.x) writes to `runs/<slug>/session.id` for `current`, and `WS_WAKE_TIMEOUT` (seconds to the first event) in `config.sh`; `WS_WAKE_UNIT_DIR` (where `--every` writes its persistent units, default `~/.config/systemd/user`); `scripts/wake.sh`. On 2.x a wake's port comes from the shared service's own `.url` in `$XDG_STATE_HOME/opencode/service.json` (`wake_url` in `scripts/lib.sh`), because every project's `ws oc` moves that one service; a 1.x wake uses the recorded port. A wake armed without `--url` or `WS_WAKE_URL` resolves that default again when it fires, since the service moves between arming and firing. A 2.x wake's password comes from `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD` when either is set, else from the same service file (`scripts/oc-service-password.sh`; `ws oc` exports it for the session). A recurring wake reads it from a 0600 file under `runs/<slug>/wake/`, never the user manager's memory. See "Waking an idle session" in `docs/opencode-orchestrator.md`. |
+| Change how an OpenCode session is woken | `WS_OC_PORT` (where `ws oc` starts looking for a free port for the session's server, recorded in `runs/<slug>/oc.port`; the `oc` arm of `bin/ws`), `WS_WAKE_URL` (a fixed server that wins over both the 2.x service file and the recorded port; empty by default), the session id the cold-start plugin (`.opencode/plugins-2x/cold-start-2x.js` on 2.x, `.opencode/plugins-1x/cold-start.js` on 1.x) writes to `runs/<slug>/session.id`, which `current` reads when the client exported no `OPENCODE_SESSION_ID` into the calling shell (`wake_session` in `scripts/lib.sh`), and `WS_WAKE_TIMEOUT` (seconds to the first event) in `config.sh`; `WS_WAKE_UNIT_DIR` (where `--every` writes its persistent units, default `~/.config/systemd/user`); `scripts/wake.sh`. `ws oc` refuses a second live tab on one project (`record_tab`/`oc_live_tabs` in `scripts/lib.sh`: each start writes `runs/<slug>/tab.<pid>` with that pid's start time before it starts the client, so the record names the launcher the client runs under (the shared fallback `exec`s the client, so there that pid is the client's own), and a launch refuses while one of those records names a process that still exists with that start time, naming it by pid and start time; `--force` starts one anyway). On 2.x the shared-service fallback (`WS_OC_SESSION_SERVER=0` or a private server that did not answer) refuses `ws oc` and `ws chat` while another project's tab is live (for `ws oc`, the chat tab too), because the one service carries one config at a time; each refusal names the live project by pid and start time, and `--force` does not bypass it. The private default needs no such refusal, because the two sessions never share a process. A 2.x wake for a session that started its own server (`runs/<slug>/oc.password` exists) uses `runs/<slug>/oc.port`; otherwise its port comes from the shared service's own `.url` in `$XDG_STATE_HOME/opencode/service.json` (`wake_url` in `scripts/lib.sh`), because every project's `ws oc` moves that one service; a 1.x wake uses the recorded port. A wake armed without `--url` or `WS_WAKE_URL` resolves that default again when it fires, since the service moves between arming and firing. A 2.x wake's password comes from `OPENCODE_PASSWORD`/`OPENCODE_SERVER_PASSWORD` when either is set, else for a session that started its own server from `runs/<slug>/oc.password`, else from the same service file (`scripts/oc-service-password.sh`; `ws oc` exports it for the session). A recurring wake reads it from a 0600 file under `runs/<slug>/wake/`, never the user manager's memory. See "Waking an idle session" in `docs/opencode-orchestrator.md`. |
 | Change the builder memory cap | `WS_BUILDER_MEM` in `config.sh` (systemd `MemoryMax` form, empty = none); `scripts/dispatch.sh` wraps the run in `systemd-run --user --scope` when systemd is there. |
 | Turn the builder shell sandbox on | `WS_SANDBOX=bwrap` in `config.sh`: `scripts/opencode_run.py config` then names `scripts/ws-sandbox-shell.sh` as OpenCode's shell, so builder commands run in bubblewrap with the home masked and no network. Probe it with `bash scripts/sandbox-check.sh`; `ws doctor` fails when it is on but bwrap is missing, setuid or older than the 0.12 floor, which the Ubuntu package does not meet; with it off doctor does not check. |
 | Change where worktrees live | `worktree_root` in `scripts/lib.sh`: `WT_ROOT`, `worktree_of`, `brief`, `opencode-perms`, `dispatch`'s exclude line and `doctor` all build on it, so one change moves every worktree. They are under `<project>/.worktrees/` (excluded via `.git/info/exclude`) so the project's own `CLAUDE.md` applies to builders and this workspace's does not. |
@@ -933,4 +1017,4 @@ Six layers, each a script: review and chain call most of them at a fixed point, 
 
 ## Testing a change
 
-`scripts/selftest.sh` checks syntax and exercises, against a throwaway repo: init (including `--dry-run` and `--force`), dispatch (dry run, prompt contents, grants, the refused-entry notes and their prompt block, `--input` files), the resume path, cold-start and its In flight block, the result check's done-when rules, the README command table against `ws help`, the review prompt, `ws teeth` (ok, toothless, n/a with its test command proven not to run, a new file's test that fails or crashes, and no worktree left behind), `ws review` stopping before the reviewer on a toothless branch and going ahead on ok and n/a, the review summary repeating the evidence-claim flags, `ws merge` (verify's verdict on its own merge, and a branch that moved during the test run refused with the merge undone), doctor, the chain's merged-step skip and a killed chain's `killed` status, `ws web` (requests listed and printed, a fetch from a local `http.server` with its sidecar, scheme and size refusals, deny, resume, the chain's stop on requests), `ws bg` and `ws ask` with stand-ins, the research role (the `--research` grants and sheet, the same config without it, and the fetch and claim scripts against a stand-in server), `ws wake` with stand-ins (`--wake` runs only those cases), the usage-limit probe and stale-result cases, the bench (corpus, `dispatch --base`/`--instructions`, transcript metrics, a replay run with a stand-in `claude` on PATH, the merge-lock wait, the report's quality-drop flag), and release (audit, the link check, `RELEASE_PATHS`, private-file refusal, every line lesson a project that ships the builder sheet must publish, and the calendar-version cases: the date version, the era, the changelog heading and the tested-clients row). Independent checks run in parallel and each is timed when `WS_SELFTEST_TIMES` names a file; a full run takes a few minutes (under ten on the machine this was written on, less when the machine is idle). For a real end-to-end check, register a scratch repo and run a small task: a dispatch, a review and a merge stay inside the default `$10` a builder run and `$8` a review get from `config.sh`.
+`scripts/selftest.sh` checks syntax and exercises, against a throwaway repo: init (including `--dry-run` and `--force`), dispatch (dry run, prompt contents, grants, the refused-entry notes and their prompt block, `--input` files), the resume path, cold-start and its In flight block, the result check's done-when rules, the README command table against `ws help`, the review prompt, `ws teeth` (ok, toothless, n/a with its test command proven not to run, a new file's test that fails or crashes, and no worktree left behind), `ws review` stopping before the reviewer on a toothless branch and going ahead on ok and n/a, the review summary repeating the evidence-claim flags, `ws merge` (verify's verdict on its own merge, and a branch that moved during the test run refused with the merge undone), doctor, the chain's merged-step skip and a killed chain's `killed` status, `ws web` (requests listed and printed, a fetch from a local `http.server` with its sidecar, scheme and size refusals, deny, resume, the chain's stop on requests), `ws bg` and `ws ask` with stand-ins, the research role (the `--research` grants and sheet, the same config without it, and the fetch and claim scripts against a stand-in server), `ws wake` with stand-ins (`--wake` runs only those cases), the usage-limit probe and stale-result cases, the bench (corpus, `dispatch --base`/`--instructions`, transcript metrics, a replay run with a stand-in `claude` on PATH, the merge-lock wait, the report's quality-drop flag), and release (audit, the link check, `RELEASE_PATHS`, private-file refusal, every line lesson a project that ships the builder sheet must publish, and the calendar-version cases: the date version, the era, the changelog heading and the tested-clients row). Independent checks run in parallel and each is timed when `WS_SELFTEST_TIMES` names a file; the merge gate's target is at or under 180 s, and `WS_SELFTEST_TIMES=<file>` writes each check's seconds so a slow section can be named. For a real end-to-end check, register a scratch repo and run a small task: a dispatch, a review and a merge stay inside the default `$10` a builder run and `$8` a review get from `config.sh`.

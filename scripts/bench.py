@@ -6,6 +6,7 @@
   bench.py runs-get <runs.tsv> <task> <arm> <trial>          prints "<run>\t<state>" when the row exists
   bench.py runs-start <runs.tsv> <run> <task> <arm> <trial> <base>
   bench.py runs-finish <runs.tsv> <run> <tests> <result.txt> <review.json or "-"> <run.jsonl> <task.md> [<teeth>]
+  bench.py score <runs.tsv> <run> <events.jsonl|-> <manifest|-> <sources|-> <workbook|-> <review-doc.json|->
   bench.py review-todo <runs.tsv> [--arm L] [--limit N] [runs...]   the done rows with no verdict, one per line
   bench.py review-set <runs.tsv> <run> <verdict> [<blocking>] [<teeth>]
   bench.py recorded-add <recorded.tsv> <task> <base> <first-run.jsonl> <first-run result.txt> <review.json or "-"> <task.md>
@@ -15,15 +16,24 @@ A review.json of "-" means no review ran: by choice (--review none) in runs-fini
 task replaced the first run's review in recorded-add.
 Writes take an exclusive lock on <file>.lock: parallel replays record into one runs.tsv at once.
 """
-import fcntl, json, os, re, sys
+import ast, fcntl, json, math, os, re, sys
 from contextlib import contextmanager
+import run_cost
 from transcript import events, run_metrics
 
 CORPUS_COLS = ["name", "base", "budget", "track", "cost", "turns", "peak_context", "flags"]
-RUNS_COLS = ["run", "task", "arm", "trial", "base", "state", "tests", "dw_met", "dw_total", "verdict", "blocking",
-             "turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied", "teeth"]
-# Rows written before teeth existed lack the last column; they read as empty, not as an error.
-LEGACY_RUNS_COLS = RUNS_COLS[:-1]
+BASE_RUNS_COLS = ["run", "task", "arm", "trial", "base", "state", "tests", "dw_met", "dw_total", "verdict", "blocking",
+                  "turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied",
+                  "teeth"]
+# A research run has no merged tests, so these columns score its report instead: how many claims cite a URL and a
+# quote, how many rate claims name their denominator, how many workbook rows the dump reproduces, and the document
+# review's verdict. They are appended so every earlier column keeps its meaning; an old row reads them as empty.
+RESEARCH_COLS = ["sourced_claims", "claims_total", "rates_with_denominator", "rate_claims",
+                 "arith_reproduced", "arith_rows", "arith_mismatches", "doc_verdict", "research_na"]
+RUNS_COLS = BASE_RUNS_COLS + RESEARCH_COLS
+# Rows written before teeth existed lack the last base column; they read as empty, not as an error. Rows written
+# before the research columns lack all of those, and still read.
+LEGACY_RUNS_COLS = BASE_RUNS_COLS[:-1]
 # Done-when as check-result graded it. Deliberate: a bench's runs.tsv does not carry these, since a running bench and
 # the rows already written must stay readable; the report reads each run's result.txt, and a recorded.tsv, which every
 # report rewrites from scratch, keeps them for first runs whose result.txt has another name.
@@ -33,6 +43,18 @@ RECORDED_COLS = RUNS_COLS + DW_COUNT_KEYS
 # step_finish was read), not a real count.
 TELEMETRY_KEYS = ("turns", "peak_context", "mean_context")
 METRIC_KEYS = ["turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied"]
+# Why a measure is absent, printed beside its ? marker. A measured 0 is a value, not an absent measure.
+METRIC_REASONS = {
+    "turns": "no model turns",
+    "peak_context": "no context",
+    "mean_context": "no context",
+    "output_tokens": "no output tokens",
+    "cache_reads": "no cache reads",
+    "cost": "no cost on this row",
+    "minutes": "no duration",
+    "denied": "no result event",
+}
+MISSING = "?"
 # arms.tsv rows: label, spec, resolved ref, then agent, model, temp, top_p and effort. Rows written before arms had
 # an agent hold only the first three and ran Claude on dispatch's default model; rows from before sampling hold five;
 # rows from before effort hold seven.
@@ -65,8 +87,11 @@ def read_tsv(path, cols):
         return []
     header = lines[0].split("\t")
     if header != cols:
-        if cols == RUNS_COLS and header == LEGACY_RUNS_COLS:
-            header = list(cols)  # old rows have no teeth yet; zip fills it empty
+        if cols == RUNS_COLS and header in (LEGACY_RUNS_COLS, BASE_RUNS_COLS):
+            header = list(cols)  # old rows have no teeth or research score; zip fills them empty
+        elif cols == RECORDED_COLS and header in (LEGACY_RUNS_COLS + DW_COUNT_KEYS,
+                                                  BASE_RUNS_COLS + DW_COUNT_KEYS, RUNS_COLS):
+            header = list(cols)  # old recorded rows lack teeth and/or the research score; zip fills them empty
         elif cols == ARMS_COLS and header in (LEGACY_ARMS_COLS, SAMPLING_ARMS_COLS):
             header = list(cols)  # old rows have no sampling or effort; zip fills them empty
         else:
@@ -84,14 +109,47 @@ def write_tsv(path, cols, rows):
 
 
 def metrics_line(path):
+    """The run's measures on one line, each absent one marked ? with its reason.
+
+    Cost uses run_cost() like the result line and the report: a positive stored cost prints itself, a stored 0 is
+    priced from its token classes with ~, and one no source can price prints ? with its reason."""
     m = run_metrics(path)
-    return " ".join(f"{k}={m[k]}" for k in METRIC_KEYS)
+    value, estimate, reason = run_cost.run_cost(path)
+    if value is None:
+        cost = f"? (unmeasured: {reason or METRIC_REASONS['cost']})"
+    elif estimate:
+        cost = f"~{round(value, 4)}"
+    else:
+        cost = f"{round(value, 4)}"
+    parts = []
+    for key in METRIC_KEYS:
+        if key == "cost":
+            parts.append(f"cost={cost}")
+        elif metric_missing(m[key], key):
+            parts.append(f"{key}=? (unmeasured: {METRIC_REASONS[key]})")
+        else:
+            parts.append(f"{key}={m[key]}")
+    return " ".join(parts)
+
+
+def measured_cost(jsonl):
+    """A run's stored cost, or its token classes priced at WS_ALLOWANCE_PRICES marked ~, else empty.
+
+    A stored 0 is what a subscription leaves, so it is replaced by the measure rather than recorded as free; a run
+    neither source can price stays empty, never $0."""
+    if not jsonl or not os.path.exists(jsonl):
+        return ""
+    value, estimate, _ = run_cost.run_cost(jsonl)
+    if value is None:
+        return ""
+    return f"~{value:.4f}" if estimate else round(value, 4)
 
 
 def corpus_add(path, name, base, budget, track, flags, jsonl):
     original = run_metrics(jsonl) if jsonl else {}
     row = {"name": name, "base": base, "budget": budget, "track": track, "flags": flags,
-           "cost": original.get("cost", ""), "turns": original.get("turns", ""), "peak_context": original.get("peak_context", "")}
+           "cost": measured_cost(jsonl), "turns": original.get("turns", ""),
+           "peak_context": original.get("peak_context", "")}
     with locked(path):
         rows = [r for r in read_tsv(path, CORPUS_COLS) if r["name"] != name] + [row]
         write_tsv(path, CORPUS_COLS, rows)
@@ -251,6 +309,7 @@ def recorded_add(path, task, base, jsonl, result_txt, review_json, task_md):
         verdict = ""
     exists = os.path.exists(jsonl)
     measures = run_metrics(jsonl) if exists else {k: "" for k in METRIC_KEYS}
+    measures["cost"] = measured_cost(jsonl) if exists else ""
     row = {"run": f"{RECORDED}-{task}", "task": task, "arm": RECORDED, "trial": "1", "base": base, "state": "done",
            "tests": "pass" if review_json != "-" else "", "dw_met": met if reported else "",
            "dw_total": max(reported, done_when_items(task_md)) if reported else "",
@@ -272,6 +331,7 @@ def runs_finish(path, run, tests, result_txt, review_json, jsonl, task_md, teeth
     met, reported = done_when_from_check(result_txt)
     verdict, blocking = review_measures(review_json)
     measures = run_metrics(jsonl) if os.path.exists(jsonl) else {k: "" for k in METRIC_KEYS}
+    measures["cost"] = measured_cost(jsonl)
     with locked(path):
         rows = read_tsv(path, RUNS_COLS)
         mine = [r for r in rows if r["run"] == run]
@@ -290,11 +350,396 @@ def runs_finish(path, run, tests, result_txt, review_json, jsonl, task_md, teeth
         write_tsv(path, RUNS_COLS, rows)
 
 
+# --- research score -------------------------------------------------------------------------------------------
+
+# The audit manifest is a table the run keeps: one row per claim, with the URL it came from and the sentence the
+# source carries. A TSV or a Markdown pipe table is accepted, and the columns may use the names a report writer would.
+MANIFEST_ALIASES = {
+    "claim": ("claim", "figure", "finding", "statement", "description", "metric"),
+    "value": ("value", "number", "percent", "percentage"),
+    "url": ("url", "urls", "source_url", "source_urls", "link", "links"),
+    "quote": ("quote", "quoted", "quoted_sentence", "sentence", "excerpt", "evidence", "words"),
+    "denominator": ("denominator", "denom", "rate_denominator", "over"),
+    "rate": ("rate", "is_rate", "rate_claim"),
+    "source_ids": ("source_ids", "source_id", "sources", "source", "citations", "citation", "source_refs"),
+}
+PERCENT = re.compile(r"\d+(?:\.\d+)?\s*%")
+RATE_WORD = re.compile(r"\b(rate|share|percent|percentage|proportion)\b", re.I)
+# A rate's sentence names its denominator when it says what the rate is over: "of the 62 biographies", "of the 100
+# sampled", "among surveyed actors". "of actors" alone does not name a countable denominator.
+DENOMINATOR_PHRASE = re.compile(r"\b(?:of|over|among|out of|across)\s+(?:the\s+)?(?:\d[\d,]*|\w+\s+"
+                                r"(?:sampled|surveyed|with|who|reporting|declaring))", re.I)
+SAFE_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name, ast.Load,
+              ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd)
+
+
+def header_key(text):
+    return re.sub(r"[^a-z0-9]+", "_", str(text).strip().lower()).strip("_")
+
+
+def safe_name(text):
+    return header_key(text)
+
+
+def cell(row, index):
+    return row[index] if index is not None and index < len(row) else ""
+
+
+def field_index(header, names):
+    """The first column whose header is one of names, after normalising spaces, case and punctuation."""
+    keys = [header_key(name) for name in header]
+    for name in names:
+        if name in keys:
+            return keys.index(name)
+    return None
+
+
+def read_table(path):
+    """Rows of a TSV or a Markdown pipe table. Raises ValueError when the file is neither."""
+    lines = open(path, errors="replace").read().splitlines()
+    tab_lines = [line for line in lines if "\t" in line]
+    pipe_lines = [line for line in lines if line.lstrip().startswith("|")]
+    if pipe_lines and (not tab_lines or len(pipe_lines) >= len(tab_lines)):
+        rows = []
+        for line in pipe_lines:
+            cells = [part.strip() for part in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r":?-{1,}:?", part.replace(" ", "")) for part in cells if part):
+                continue  # the | --- | separator
+            if any(cells):
+                rows.append(cells)
+    elif tab_lines:
+        rows = [line.split("\t") for line in lines if line.strip()]
+    else:
+        raise ValueError("not a TSV or Markdown table")
+    if not rows:
+        raise ValueError("the table has no rows")
+    return rows
+
+
+def read_source_urls(path):
+    """id -> url from a source index. No index on record returns an empty map; score_manifest refuses the score when
+    a claim needs the index. A supplied but unreadable one raises, so a corrupt index is reported rather than
+    counting every source-id-only claim unsourced."""
+    if not path or path == "-":
+        return {}
+    rows = read_table(path)
+    header = rows[0]
+    id_index = field_index(header, ("id", "source_id"))
+    url_index = field_index(header, ("url", "source_url", "link"))
+    if id_index is None or url_index is None:
+        raise ValueError(f"no id and url columns in {path}")
+    urls = {}
+    for row in rows[1:]:
+        key, url = cell(row, id_index).strip(), cell(row, url_index).strip()
+        if key and url:
+            urls[key] = url
+    return urls
+
+
+def split_refs(text):
+    return [part for part in re.split(r"[,;\s]+", text or "") if part]
+
+
+def claim_url(claim, source_urls):
+    """A URL the claim carries itself, else one its source ids resolve to."""
+    for key in ("url", "source_ids"):
+        for part in split_refs(claim[key]):
+            if re.match(r"https?://", part, re.I):
+                return part
+    for source_id in split_refs(claim["source_ids"]):
+        if source_urls.get(source_id):
+            return source_urls[source_id]
+    return ""
+
+
+def names_denominator(claim):
+    value = claim["denominator"].strip()
+    if value and value.lower() not in ("everyone", "all", "total", "n/a", "na", "none", "-", "unstated"):
+        return True
+    return bool(DENOMINATOR_PHRASE.search(claim["claim"] + " " + claim["quote"]))
+
+
+def is_rate_claim(claim):
+    flag = claim["rate"].strip().lower()
+    if flag:
+        return flag in ("yes", "true", "1", "y", "rate", "rate claim")
+    if claim["denominator"].strip():
+        return True
+    text = claim["claim"] + " " + claim["value"]
+    return bool(PERCENT.search(text) or RATE_WORD.search(text))
+
+
+def score_manifest(path, sources_path):
+    """(counts, "") for the manifest, or (None, why it cannot be scored)."""
+    try:
+        rows = read_table(path)
+    except (OSError, ValueError) as exc:
+        return None, f"no readable manifest at {path}: {exc}"
+    header = rows[0]
+    if field_index(header, MANIFEST_ALIASES["claim"]) is None:
+        return None, f"manifest at {path} has no claim column"
+    indexes = {key: field_index(header, names) for key, names in MANIFEST_ALIASES.items()}
+    claims = []
+    for row in rows[1:]:
+        claim = {key: cell(row, indexes[key]).strip() for key in MANIFEST_ALIASES}
+        if claim["claim"] or claim["value"] or claim["quote"]:
+            claims.append(claim)
+    if not claims:
+        return None, f"manifest at {path} has no claim rows"
+    # A source id resolves only through the index. Without one the claim would be counted unsourced for lack of a
+    # file, not for lack of provenance, so the share is n/a with the reason. A manifest carrying its own URLs scores.
+    if not sources_path or sources_path == "-":
+        if any(split_refs(claim["source_ids"]) and not claim_url(claim, {}) for claim in claims):
+            return None, f"manifest at {path} cites source ids but no source index was supplied (--sources)"
+    try:
+        source_urls = read_source_urls(sources_path)
+    except (OSError, ValueError) as exc:
+        return None, f"no readable source index at {sources_path}: {exc}"
+    sourced = sum(bool(claim_url(claim, source_urls)) and bool(claim["quote"]) for claim in claims)
+    rates = [claim for claim in claims if is_rate_claim(claim)]
+    named = sum(names_denominator(claim) for claim in rates)
+    return {"claims": len(claims), "sourced": sourced, "rates": len(rates), "named": named}, ""
+
+
+def number_of(text):
+    """A cell as a number, with a trailing % divided by 100 and grouping commas removed."""
+    value = str(text).strip().replace(",", "")
+    if not value:
+        raise ValueError("empty cell")
+    percent = value.endswith("%")
+    if percent:
+        value = value[:-1]
+    if value.startswith("$"):
+        value = value[1:]
+    try:
+        number = float(value)
+    except ValueError:
+        raise ValueError(f"not a number: {text!r}")
+    return number / 100 if percent else number
+
+
+def eval_expression(expression, values):
+    """Arithmetic over the row's other columns by header name. Only + - * / and parentheses are allowed."""
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"unreadable formula {expression!r}: {exc.msg}")
+    for node in ast.walk(tree):
+        if not isinstance(node, SAFE_NODES):
+            raise ValueError(f"unsupported token {type(node).__name__} in {expression!r}")
+
+    def walk(node):
+        if isinstance(node, ast.Expression):
+            return walk(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return float(node.value)
+        if isinstance(node, ast.Name):
+            name = safe_name(node.id)
+            if name not in values:
+                raise ValueError(f"unknown column {node.id} in {expression!r}")
+            return number_of(values[name])
+        if isinstance(node, ast.UnaryOp):
+            value = walk(node.operand)
+            return -value if isinstance(node.op, ast.USub) else value
+        if isinstance(node, ast.BinOp):
+            left, right = walk(node.left), walk(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                if right == 0:
+                    raise ValueError("division by zero")
+                return left / right
+        raise ValueError(f"unsupported expression {expression!r}")
+    return walk(tree)
+
+
+def column_letter(index):
+    letters = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def read_workbook_dump(path):
+    if path.lower().endswith(".xlsx"):
+        import xlsx_dump
+        return xlsx_dump.dump(path)
+    return open(path, errors="replace").read()
+
+
+def parse_dump(text):
+    """{sheet: [rows]} from xlsx_dump's text, or one unnamed sheet for a plain TSV dump."""
+    sheets, name, rows = {}, "Sheet", []
+    for line in text.splitlines():
+        if line.startswith("## Sheet: "):
+            if rows:
+                sheets[name] = rows
+            name, rows = line[len("## Sheet: "):].strip() or "Sheet", []
+        elif line.startswith("(stopped after "):
+            continue
+        elif line.strip():
+            rows.append(line.split("\t"))
+    if rows:
+        sheets[name] = rows
+    return sheets
+
+
+def score_workbook(path):
+    """(reproduced/rows and every mismatch by cell, "") or (None, why it cannot be scored).
+
+    A checked row has a Formula (or Computation) cell: "Target = expression" over other columns by header name, or
+    just the expression when the sheet has a Value, Rate, Result, Computed or Stored column. A cell that does not
+    recompute is listed as Sheet!D2 with its stored and computed values, never silently skipped."""
+    if not path or path == "-":
+        return None, "no workbook on record"
+    try:
+        text = read_workbook_dump(path)
+    except (OSError, ValueError) as exc:
+        return None, f"no readable workbook at {path}: {exc}"
+    reproduced = checked = 0
+    mismatches = []
+    for sheet, rows in parse_dump(text).items():
+        if not rows:
+            continue
+        header = rows[0]
+        formula_index = field_index(header, ("formula", "computation"))
+        if formula_index is None:
+            continue
+        names = [safe_name(name) for name in header]
+        value_index = next((i for i, name in enumerate(names)
+                            if name in ("value", "rate", "result", "computed", "stored")), None)
+        for number, row in enumerate(rows[1:], start=2):
+            text_value = cell(row, formula_index).strip()
+            if not text_value:
+                continue
+            checked += 1
+            if text_value.startswith("="):
+                text_value = text_value[1:]
+            if "=" in text_value:
+                target, expression = text_value.split("=", 1)
+                target, expression = target.strip(), expression.strip()
+            else:
+                target, expression = "", text_value
+            target_name = safe_name(target) if target else ""
+            target_index = names.index(target_name) if target_name in names else value_index
+            if target_index is None:
+                mismatches.append(f"{sheet}!{column_letter(formula_index)}{number}: no value column")
+                continue
+            stored_text = cell(row, target_index)
+            values = {names[i]: cell(row, i) for i in range(len(header))
+                      if i != formula_index and names[i] and cell(row, i).strip()}
+            try:
+                computed = eval_expression(expression, values)
+                stored = number_of(stored_text)
+            except ValueError as exc:
+                mismatches.append(f"{sheet}!{column_letter(target_index)}{number}: {exc}")
+                continue
+            if math.isclose(stored, computed, rel_tol=1e-9, abs_tol=1e-9):
+                reproduced += 1
+            else:
+                mismatches.append(f"{sheet}!{column_letter(target_index)}{number}: "
+                                  f"stored {stored_text} computed {computed:g}")
+    if checked == 0:
+        return None, f"workbook at {path} has no rows with a formula"
+    return {"rows": checked, "reproduced": reproduced, "mismatches": mismatches}, ""
+
+
+def read_review(path):
+    """(verdict, "") from a ws review-doc record, or ("", why there is none)."""
+    if not path or path == "-":
+        return "", "no review on record"
+    if not os.path.exists(path):
+        return "", f"no review at {path}"
+    try:
+        record = json.load(open(path))
+    except (OSError, ValueError) as exc:
+        return "", f"review at {path} is not readable JSON: {exc}"
+    verdict = str(record.get("verdict") or "").strip()
+    if not verdict:
+        return "", f"review at {path} has no verdict"
+    return verdict, ""
+
+
+def clear_research(row):
+    for key in RESEARCH_COLS:
+        row[key] = ""
+
+
+def score_line(row, claims, arithmetic, verdict, reasons):
+    parts = [f"requests={row.get('turns') or 'n/a'}",
+             f"wall_minutes={row.get('minutes') or 'n/a'}",
+             f"peak_context={row.get('peak_context') or 'n/a'}",
+             f"sourced={claims['sourced']}/{claims['claims']}" if claims else "sourced=n/a",
+             f"denominators={claims['named']}/{claims['rates']}" if claims and claims["rates"] else "denominators=n/a",
+             f"arithmetic={arithmetic['reproduced']}/{arithmetic['rows']}" if arithmetic else "arithmetic=n/a",
+             f"review={verdict or 'n/a'}"]
+    if arithmetic and arithmetic["mismatches"]:
+        parts.insert(-1, "mismatches=" + "; ".join(arithmetic["mismatches"]))
+    print("bench: score " + row["run"] + " " + " ".join(parts))
+    if reasons:
+        print("bench: score n/a: " + "; ".join(reasons))
+
+
+def score_run(path, run, events_path, manifest, sources, workbook, review):
+    reasons = []
+    with locked(path):
+        rows = read_tsv(path, RUNS_COLS)
+        mine = [row for row in rows if row["run"] == run]
+        if not mine:
+            sys.exit(f"bench: no row for run {run} in {path}")
+        row = mine[0]
+        clear_research(row)
+        if events_path and events_path != "-":
+            if os.path.exists(events_path):
+                measures = run_metrics(events_path)
+                row.update({key: measures[key] for key in METRIC_KEYS if measures[key] != ""})
+            else:
+                reasons.append(f"events: no log at {events_path}")
+        claims, claim_note = (None, "no manifest on record")
+        if manifest and manifest != "-":
+            claims, claim_note = score_manifest(manifest, sources)
+        if claims:
+            row.update({"sourced_claims": str(claims["sourced"]), "claims_total": str(claims["claims"]),
+                        "rates_with_denominator": str(claims["named"]), "rate_claims": str(claims["rates"])})
+            if not claims["rates"]:
+                reasons.append("denominator: manifest has no rate claims")
+        else:
+            reasons.append(f"sourced: {claim_note}")
+            reasons.append(f"denominator: {claim_note}")
+        arithmetic, arithmetic_note = (None, "no workbook on record")
+        if workbook and workbook != "-":
+            arithmetic, arithmetic_note = score_workbook(workbook)
+        if arithmetic:
+            row.update({"arith_reproduced": str(arithmetic["reproduced"]), "arith_rows": str(arithmetic["rows"]),
+                        "arith_mismatches": "; ".join(arithmetic["mismatches"])})
+        else:
+            reasons.append(f"arithmetic: {arithmetic_note}")
+        verdict, review_note = read_review(review)
+        row["doc_verdict"] = verdict
+        if not verdict:
+            reasons.append(f"review: {review_note}")
+        row["research_na"] = "; ".join(reasons)
+        # A research run has no test gate to finish it: scoring its own evidence is what makes the row done, so the
+        # report does not leave a scored run out as unfinished.
+        row["state"] = "done"
+        write_tsv(path, RUNS_COLS, rows)
+    score_line(row, claims, arithmetic, verdict, reasons)
+
+
 # --- report ---------------------------------------------------------------------------------------------------
 
 def number(value):
+    text = str(value).strip()
+    if text.startswith("~"):
+        text = text[1:]  # an estimated cost keeps its marker in the row; its mean is still a number
     try:
-        return float(value)
+        return float(text)
     except (TypeError, ValueError):
         return None
 
@@ -304,9 +749,15 @@ def mean(values):
     return sum(values) / len(values) if values else None
 
 
+def metric_missing(value, key):
+    """Whether a measure is absent: no number, or a telemetry zero, which a run that always takes at least one model
+    call cannot report, so the report reads it as a log without that measure rather than a real count."""
+    number_value = number(value)
+    return number_value is None or (key in TELEMETRY_KEYS and not number_value)
+
+
 def measure(row, key):
-    value = number(row[key])
-    return None if key in TELEMETRY_KEYS and not value else value
+    return None if metric_missing(row[key], key) else number(row[key])
 
 
 def claimed(row):
@@ -386,7 +837,7 @@ def teeth_errors(rows):
     return sum(r.get("teeth", "").startswith("error") for r in rows)
 
 
-def fmt(value, kind="", missing="-"):
+def fmt(value, kind="", missing=MISSING):
     if value is None:
         return missing
     if kind == "%":
@@ -396,7 +847,7 @@ def fmt(value, kind="", missing="-"):
     return f"{value:.1f}" if abs(value) < 100 else f"{value:.0f}"
 
 
-def spread_text(values, missing="-"):
+def spread_text(values, missing=MISSING):
     values = [v for v in values if v is not None]
     if not values:
         return missing
@@ -415,6 +866,72 @@ def read_arms(path):
     return info
 
 
+def research_scored(row):
+    return any(row.get(key, "") for key in RESEARCH_COLS)
+
+
+def research_reasons(rows):
+    reasons = []
+    for row in rows:
+        reasons += [part.strip() for part in (row.get("research_na") or "").split(";") if part.strip()]
+    return reasons
+
+
+def research_text(rows):
+    """One arm's four research numbers, with each missing measure's reason instead of a zero.
+
+    An old row carries none of the research columns: it reads as "-" (not scored), not as n/a. A scored row with a
+    missing manifest, workbook or review says why, so the report never turns an absent file into 0/0."""
+    scored = [row for row in rows if research_scored(row)]
+    if not scored:
+        return "-"
+    reasons = research_reasons(scored)
+
+    def reason(label, fallback):
+        for text in reasons:
+            if text.lower().startswith(label + ":"):
+                return text.split(":", 1)[1].strip()
+        return fallback
+
+    def total(key):
+        return sum(int(number(row.get(key)) or 0) for row in scored)
+
+    parts = [f"req {fmt(mean(measure(row, 'turns') for row in scored), '', 'n/a')}",
+             f"wall {fmt(mean(number(row.get('minutes')) for row in scored), '', 'n/a')} min",
+             f"peak {fmt(mean(measure(row, 'peak_context') for row in scored), '', 'n/a')}"]
+    claims, sourced = total("claims_total"), total("sourced_claims")
+    if claims:
+        parts.append(f"src {sourced}/{claims} ({100 * sourced / claims:.0f}%)")
+    else:
+        parts.append(f"src n/a ({reason('sourced', 'not scored')})")
+    rates, named = total("rate_claims"), total("rates_with_denominator")
+    if rates:
+        parts.append(f"den {named}/{rates} ({100 * named / rates:.0f}%)")
+    else:
+        parts.append(f"den n/a ({reason('denominator', 'no rate claims')})")
+    rows_checked, reproduced = total("arith_rows"), total("arith_reproduced")
+    mismatches = [part.strip() for row in scored for part in (row.get("arith_mismatches") or "").split(";")
+                  if part.strip()]
+    if rows_checked:
+        parts.append(f"arith {reproduced}/{rows_checked}" + (f" ({', '.join(mismatches)})" if mismatches else ""))
+    else:
+        parts.append(f"arith n/a ({reason('arithmetic', 'not scored')})")
+    verdicts = {}
+    for row in scored:
+        verdict = row.get("doc_verdict", "").strip()
+        if verdict:
+            verdicts[verdict] = verdicts.get(verdict, 0) + 1
+    if verdicts:
+        parts.append("rev " + ", ".join(f"{verdict} {count}" for verdict, count in sorted(verdicts.items())))
+    else:
+        parts.append(f"rev n/a ({reason('review', 'no review on record')})")
+    return "; ".join(parts)
+
+
+def research_mismatches(rows):
+    return [part.strip() for row in rows for part in (row.get("arith_mismatches") or "").split(";") if part.strip()]
+
+
 def report(title, rows, baseline, arm_info):
     done = [r for r in rows if r["state"] == "done"]
     unfinished = len(rows) - len(done)
@@ -429,9 +946,12 @@ def report(title, rows, baseline, arm_info):
     temp_of = {a: arm_info.get(a, default_arm)[2] for a in arms}
     top_p_of = {a: arm_info.get(a, default_arm)[3] for a in arms}
     effort_of = {a: arm_info.get(a, default_arm)[4] for a in arms}
+    tilde = any(str(r.get("cost", "")).startswith("~") for r in done)
     print("cost $ is as each agent reports it"
           + ("; OpenCode's step costs are OpenCode Go's notional per-token prices, not what the subscription charges"
-             if "opencode" in agent_of.values() else ""))
+             if "opencode" in agent_of.values() else "")
+          + ("; a cost recorded with ~ is priced from token classes at WS_ALLOWANCE_PRICES, a measure for comparison, "
+             "not the subscription's bill" if tilde else ""))
     if RECORDED in arms:
         print(f"arm {RECORDED}: the corpus tasks' first runs as recorded, not replayed; their tests and review verdict "
               "are known only where no later round followed")
@@ -480,12 +1000,25 @@ def report(title, rows, baseline, arm_info):
     errors = {a: teeth_errors(by_arm[a]) for a in arms}
     if any(errors.values()):
         line("teeth error", [str(errors[a]) if errors[a] else "-" for a in arms])
+    print(f"  {'research score':<22}" + "".join(f" {research_text(by_arm[a]):>{width - 1}}" for a in arms))
+    for arm in arms:
+        cells = research_mismatches(by_arm[arm])
+        if cells:
+            print(f"  research arithmetic mismatch ({arm}): {', '.join(cells)}")
     print("cost (mean per run)")
+    absent = []
     for key, label, kind in (("turns", "turns", ""), ("peak_context", "peak context", ""), ("mean_context", "mean context", ""),
                              ("output_tokens", "output tokens", ""), ("cache_reads", "cache reads", ""),
                              ("cost", "cost $", "$"), ("minutes", "minutes", ""), ("denied", "denied calls", "")):
-        missing = "n/a" if key in TELEMETRY_KEYS else "-"
-        line(label, [fmt(mean(measure(r, key) for r in by_arm[a]), kind, missing) for a in arms])
+        line(label, [fmt(mean(measure(r, key) for r in by_arm[a]), kind) for a in arms])
+        if any(any(measure(r, key) is None for r in by_arm[a]) for a in arms):
+            absent.append(f"{label} ({METRIC_REASONS[key]})")
+    if any(arm_rate(by_arm[a], "merge verdicts") is None for a in arms):
+        absent.append("merge verdicts (no reviewed run)")
+    if any(arm_rate(by_arm[a], "tests passed") is None for a in arms):
+        absent.append("tests passed (no graded tests)")
+    if absent:
+        print("  unmeasured (?): " + "; ".join(absent))
     if base in by_arm:
         for arm in arms:
             if arm == base:
@@ -514,8 +1047,8 @@ def report(title, rows, baseline, arm_info):
             blocking = mean(number(r["blocking"]) for r in mine)
             print(f"    {arm} ({agent_of[arm]} {model_of[arm]}): tests {passed}/{tested}  {done_when_text(mine)}  merge {merges}/{reviewed}  "
                   f"blocking {fmt(blocking)}  cost $ {spread_text([number(r['cost']) for r in mine])}  "
-                  f"turns {spread_text([measure(r, 'turns') for r in mine], 'n/a')}  "
-                  f"peak context {spread_text([measure(r, 'peak_context') for r in mine], 'n/a')}  "
+                  f"turns {spread_text([measure(r, 'turns') for r in mine])}  "
+                  f"peak context {spread_text([measure(r, 'peak_context') for r in mine])}  "
                   f"minutes {spread_text([number(r['minutes']) for r in mine])}")
 
 
@@ -559,6 +1092,8 @@ def main(argv):
         runs_start(*args)
     elif command == "runs-finish" and len(args) in (7, 8):
         runs_finish(*args)
+    elif command == "score" and len(args) == 7:
+        score_run(*args)
     elif command == "review-todo" and args:
         review_todo(args[0], args[1:])
     elif command == "review-set" and len(args) in (3, 4, 5):

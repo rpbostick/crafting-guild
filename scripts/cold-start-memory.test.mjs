@@ -31,7 +31,7 @@ writeFileSync(counter, "");
 const coldStart = join(work, "cold-start-stand-in.sh");
 writeFileSync(
   coldStart,
-  `#!/usr/bin/env bash\necho run >> ${JSON.stringify(counter)}\nprintf 'BRIEF-RUN-%s\\n' "$(wc -l < ${JSON.stringify(counter)})"\n`,
+  `#!/usr/bin/env bash\necho run >> ${JSON.stringify(counter)}\nprintf 'BRIEF-RUN-%s SESSION-%s\\n' "$(wc -l < ${JSON.stringify(counter)})" "\${WS_SESSION_ID:-none}"\n`,
 );
 chmodSync(coldStart, 0o755);
 
@@ -56,6 +56,7 @@ const hooks = await load({ dir: memoryDir });
 const first = await systemText(hooks, "ses_one");
 assert.equal(first.length, 2, "one block for the brief and one for the memory");
 const text = first.join("\n");
+assert.match(text, /SESSION-ses_one/, "the brief gets the caller's session id to leave its own line out");
 assert.match(text, /index line/, "the index is present");
 assert.match(text, /FEEDBACK-BODY-SHORT/, "a feedback body is present");
 assert.match(text, /FEEDBACK-BODY-FLAT/, "a top-level type: feedback counts");
@@ -120,7 +121,8 @@ process.env.WS_MEMORY_DIR = memoryDir;
 const uncapped = await ColdStartPlugin({ directory: work }, { script: coldStart, settings: noCap });
 assert.match((await systemText(uncapped, "ses_nocap"))[1], /Memory unavailable .*WS_MEMORY_CAP/);
 
-// The first request of a session records its id in runs/<slug>/session.id, once; a later session replaces it.
+// The first request of a session records its id in runs/<slug>/session.id, once; a later session replaces it. Nothing
+// else is written there: the client exports the id to every shell it runs, so no second record is needed.
 const runs = join(work, "runs", "fixture-slug");
 mkdirSync(runs, { recursive: true });
 process.env.WS_MEMORY_DIR = "";
@@ -128,12 +130,13 @@ process.env.WS_PROJECT = "fixture-slug";
 const recorder = await ColdStartPlugin({ directory: work }, { script: coldStart, settings });
 await systemText(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec1\n", "the session id is recorded");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "only session.id is written, and no temp file is left");
 writeFileSync(join(runs, "session.id"), "ses_overwritten\n");
 await systemText(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_overwritten\n", "a later request does not write again");
 await systemText(recorder, "ses_rec2");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec2\n", "a new session records its id");
-assert.deepEqual(readdirSync(runs), ["session.id"], "no temp file is left");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "a new session still writes nothing but session.id");
 
 // No WS_PROJECT, or no runs directory for it: nothing is written and the hook does not throw.
 process.env.WS_PROJECT = "";

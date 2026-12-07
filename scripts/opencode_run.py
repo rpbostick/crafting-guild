@@ -849,6 +849,9 @@ WEB_PROMPT_TIMEOUT = 120
 SESSION_TIMEOUT = 30
 # Below the 90 seconds doctor allows the probe; a first request in a directory starts OpenCode's instance there.
 SKILL_LIST_TIMEOUT = 60
+# 2.4.5 scans a location's skills asynchronously and can answer the first list request with []; retry within this budget.
+SKILL_LIST_RETRY_BUDGET = 15
+SKILL_LIST_RETRY_DELAY = 0.5
 # Below the 150 seconds doctor allows the skill-call probe; the model reads the skill and answers in one turn.
 SKILL_CALL_TIMEOUT = 120
 # What a probe call can raise: no connection, no answer in time, or a 200 that is not JSON.
@@ -1160,26 +1163,102 @@ def skill_name(skill_file, folder):
 
 
 def user_skill_names(skills_dir):
-    """The skills a Claude Code user has: each folder in skills_dir that holds a SKILL.md, by its listed name."""
+    """The skills a Claude Code user has: each folder in skills_dir that holds a SKILL.md, as (id, display name)."""
     if not os.path.isdir(skills_dir):
         return []
-    files = [(os.path.join(skills_dir, name, "SKILL.md"), name) for name in os.listdir(skills_dir)]
-    return sorted(skill_name(path, name) for path, name in files if os.path.isfile(path))
+    skills = []
+    for folder in os.listdir(skills_dir):
+        path = os.path.join(skills_dir, folder, "SKILL.md")
+        if os.path.isfile(path):
+            skills.append((folder, skill_name(path, folder)))
+    return sorted(skills, key=lambda pair: pair[1])
 
 
-def skill_verdict(listed, probe_name, marker, user_names):
-    """What the server's skill list shows. A skill counts as loaded only with its body, the part a session is given."""
-    bodies = {skill.get("name"): str(skill.get("content") or "") for skill in listed if isinstance(skill, dict)}
-    if probe_name not in bodies:
-        return f"not loaded: the throwaway project skill {probe_name} is not listed (the server lists {len(bodies)})"
-    if marker not in bodies[probe_name]:
-        return f"not loaded: the throwaway project skill {probe_name} is listed without its body"
-    loaded = [name for name in user_names if bodies.get(name)]
-    missing = [name for name in user_names if not bodies.get(name)]
+def listed_skill(skill, probe_id):
+    """True when a listed skill is the probe's own, by path-derived id or frontmatter name."""
+    if not isinstance(skill, dict):
+        return False
+    return (skill.get("id") is not None and str(skill["id"]) == str(probe_id)) or \
+           (skill.get("name") is not None and str(skill["name"]) == str(probe_id))
+
+
+def skill_verdict(listed, probe_id, marker, user_skills):
+    """What the server's skill list shows. A skill counts as loaded only with its body, the part a session is given.
+
+    2.x lists a skill's path-derived `id` and its frontmatter `name`; 1.x lists only the name. A skill matches on either,
+    so a project skill whose display differs from its directory still matches the directory the probe wrote, and a user
+    skill whose folder differs from its display is not reported missing on 1.x.
+    """
+    by_id = {}
+    by_name = {}
+    for skill in listed:
+        if not isinstance(skill, dict):
+            continue
+        if skill.get("id") is not None:
+            by_id[str(skill["id"])] = skill
+        if skill.get("name") is not None:
+            by_name[str(skill["name"])] = skill
+
+    def find(skill_id, display):
+        return by_id.get(str(skill_id)) or by_name.get(str(display))
+
+    probe = next((skill for skill in listed if listed_skill(skill, probe_id)), None)
+    listed_count = sum(1 for skill in listed if isinstance(skill, dict))
+    if probe is None:
+        return f"not loaded: the throwaway project skill {probe_id} is not listed (the server lists {listed_count})"
+    display = str(probe.get("name") or probe_id)
+    if marker not in str(probe.get("content") or ""):
+        return f"not loaded: the throwaway project skill {display} is listed without its body"
+    loaded = []
+    missing = []
+    for skill_id, label in user_skills:
+        skill = find(skill_id, label)
+        (loaded if str((skill or {}).get("content") or "") else missing).append(label)
     if missing:
-        return f"not loaded: {len(loaded)} of {len(user_names)} user skills listed, missing {', '.join(missing)}"
+        return f"not loaded: {len(loaded)} of {len(user_skills)} user skills listed, missing {', '.join(missing)}"
     names = f" ({', '.join(loaded)})" if loaded else ""
-    return f"loaded: a throwaway project skill and {len(loaded)} of {len(user_names)} user skills{names}"
+    # Name the display label only when it differs from the directory id the probe was given.
+    label = f" {display}" if display != probe_id else ""
+    return f"loaded: a throwaway project skill{label} and {len(loaded)} of {len(user_skills)} user skills{names}"
+
+
+def skill_list(base, password, path, probe_id):
+    """The skill list at path, retrying until the probe's own entry appears or the budget ends.
+
+    Deliberate: a 2.x server scopes the list by `location[directory]`, can answer the first request with [] while it
+    scans, and can list the user's skills before a project's own appears (reports/opencode-245-probe.md:222 and
+    `.ws-evidence/skill-rows.log`). A non-empty list therefore does not prove the probe's skill is there; wait for an
+    entry matching its id or name. The caller creates a session in the location first, because 2.4.5 lists a project's
+    skills only once one exists there. The wait is bounded so a skill the server never lists still reports with the
+    list it saw.
+    """
+    deadline = time.monotonic() + SKILL_LIST_RETRY_BUDGET
+    while True:
+        status, listed = probe_request(base, password, "GET", path, timeout=SKILL_LIST_TIMEOUT)
+        if status != 200:
+            return status, listed
+        listed = unwrap(listed)
+        found = isinstance(listed, list) and any(listed_skill(skill, probe_id) for skill in listed)
+        if not isinstance(listed, list) or found or time.monotonic() >= deadline:
+            return status, listed
+        time.sleep(SKILL_LIST_RETRY_DELAY)
+
+
+def skill_session(base, password, directory):
+    """An empty session in the location: 2.4.5 lists a project's skills only once a session exists there.
+
+    The body carries `location.directory`, which is the same location the list read scopes by; no model call is made.
+    """
+    try:
+        status, session = probe_request(base, password, "POST", api(2, "/session"),
+                                        {"title": "skill probe", "location": {"directory": directory}},
+                                        timeout=SESSION_TIMEOUT)
+    except PROBE_ERRORS as exc:
+        return None, f"cannot reach the OpenCode server: {exc}"
+    session = unwrap(session)
+    if status != 200 or not isinstance(session, dict) or not session.get("id"):
+        return None, f"POST {api(2, '/session')} returned HTTP {status}: {json.dumps(session)[:300]}"
+    return str(session["id"]), None
 
 
 def skill_probe(argv):
@@ -1191,21 +1270,39 @@ def skill_probe(argv):
     opts = parse_probe_args(argv, "skill-probe", ("--url", "--password", "--directory", "--name", "--marker",
                                                   "--user-skills"), ())
     line = line_of(opts)
-    path = f"{api(line, '/skill')}?directory={urllib.parse.quote(opts['--directory'], safe='')}"
+    # A 2.x session takes its location from the create body's `location.directory`; the list scopes by
+    # `location[directory]`. A bare `?directory=` leaves the list at the server's cwd on 2.2.7
+    # (`.ws-evidence/skill-rows.log` row "bare") and 2.4.5 ignores it (`reports/opencode-245-probe.md:222`).
+    base, password, directory = opts["--url"], opts["--password"], opts["--directory"]
+    query = "location[directory]" if line == 2 else "directory"
+    path = f"{api(line, '/skill')}?{urllib.parse.urlencode({query: directory})}"
+    session_id = None
     try:
-        status, listed = probe_request(opts["--url"], opts["--password"], "GET", path, timeout=SKILL_LIST_TIMEOUT)
-    except json.JSONDecodeError:
-        return f"not available: the server has no skill list ({path} did not answer with JSON)"
-    except (urllib.error.URLError, TimeoutError) as exc:
-        return f"failed: cannot reach the OpenCode server: {exc}"
-    if status == 404:
-        return f"not available: the server has no skill list ({api(line, '/skill')} returned HTTP 404)"
-    if status != 200:
-        return f"failed: GET {api(line, '/skill')} returned HTTP {status}: {json.dumps(listed)[:300]}"
-    listed = unwrap(listed)
-    if not isinstance(listed, list):
-        return f"failed: GET {api(line, '/skill')} did not return a list: {json.dumps(listed)[:300]}"
-    return skill_verdict(listed, opts["--name"], opts["--marker"], user_skill_names(opts["--user-skills"]))
+        if line == 2:
+            # 2.x lists a location's skills only once a session exists there; the list read is scoped to that location.
+            session_id, error = skill_session(base, password, directory)
+            if error:
+                return f"failed: {error}"
+        try:
+            status, listed = skill_list(base, password, path, opts["--name"])
+        except json.JSONDecodeError:
+            return f"not available: the server has no skill list ({path} did not answer with JSON)"
+        except (urllib.error.URLError, TimeoutError) as exc:
+            return f"failed: cannot reach the OpenCode server: {exc}"
+        if status == 404:
+            return f"not available: the server has no skill list ({api(line, '/skill')} returned HTTP 404)"
+        if status != 200:
+            return f"failed: GET {api(line, '/skill')} returned HTTP {status}: {json.dumps(listed)[:300]}"
+        if not isinstance(listed, list):
+            return f"failed: GET {api(line, '/skill')} did not return a list: {json.dumps(listed)[:300]}"
+        return skill_verdict(listed, opts["--name"], opts["--marker"], user_skill_names(opts["--user-skills"]))
+    finally:
+        if session_id is not None:
+            try:
+                probe_request(base, password, "DELETE", api(line, f"/session/{session_id}"), timeout=10,
+                              directory=directory)
+            except PROBE_ERRORS:
+                pass
 
 
 def skill_call_verdict(name, marker, parts):
@@ -1247,8 +1344,10 @@ def skill_call_probe(argv):
     if line == 2:
         permission = [{"action": "*", "resource": "*", "effect": "deny"},
                       {"action": "skill", "resource": "*", "effect": "allow"}]
+        # 2.x takes a session's project from the create body's `location.directory`; a `?directory=` query is not
+        # the session's location, so the skill tool would look in the server's own project and fail to load it.
         create = {"title": "skill call probe", "permissions": permission,
-                  "model": {"providerID": provider, "id": model_id}}
+                  "model": {"providerID": provider, "id": model_id}, "location": {"directory": directory}}
     else:
         permission = [{"permission": "*", "pattern": "*", "action": "deny"},
                       {"permission": "skill", "pattern": "*", "action": "allow"}]

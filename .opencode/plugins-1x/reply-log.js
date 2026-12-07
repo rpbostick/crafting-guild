@@ -49,7 +49,11 @@ export const ReplyLogPlugin = async (input = {}, options = {}) => {
   // Deliberate: a headless builder sets WS_RUN_EVENTS and its reply is a result document, not an orchestrator reply.
   if (process.env.WS_RUN_EVENTS) return {};
   const opts = options ?? {};
-  const directory = input.directory ?? process.cwd();
+  // A chat session runs in the chat folder; its replies still belong with the workspace's runs, under runs/chat.
+  const chat = (process.env.WS_CHAT_DIR ?? "").trim() !== "";
+  const directory = chat
+    ? (process.env.WS_CHAT_WORKSPACE ?? "").trim() || process.cwd()
+    : input.directory ?? process.cwd();
   const done = new Set();
 
   return {
@@ -64,7 +68,7 @@ export const ReplyLogPlugin = async (input = {}, options = {}) => {
         const timeZone = opts.timeZone ?? process.env.WS_TZ ?? "";
         const { date, time, zone } = localStamp(when, timeZone);
         const banner = `━━ ${time} ━━`;
-        const slug = readSlug(directory);
+        const slug = chat ? "chat" : readSlug(directory);
         // A slug becomes a path component; anything else is a broken selection, not a project to write under.
         if (/^[A-Za-z0-9._-]+$/.test(slug)) {
           saveReply(directory, slug, `${date} ${time} ${zone}`.trim(), output.text.trimEnd());

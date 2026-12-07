@@ -20,6 +20,7 @@ Crafting Guild is meant to be reshaped: the model, the client, the review rules,
 
 - **Files:** `checklist.md` holds the numbered rules (keep the list the same size: a new rule displaces an old one), `agents/reviewer.md` sets the posture, `lessons/reviewer.md` holds the lessons, and `scripts/review.sh` builds the prompt from both files.
 - **Half-changed:** a rule reworded in only one of `checklist.md` and `lessons/reviewer.md` gives the reviewer two answers; `schema/review.json` and the merge still expect one verdict, and `scripts/precheck.sh` decides the rules a script can check.
+- **Teeth:** `ws teeth` answers `teeth: n/a the branch changes test setup, not a test case` for setup-only changes and `teeth: n/a the branch changes only dependency manifests or lockfiles` for a manifest-only change with no test case, so neither is judged toothless; `WS_TEETH_SETUP_GLOBS` in a project's conf replaces the default setup globs.
 - **Check:** `bash scripts/selftest.sh` (its review-prompt case asserts the prompt carries the review JSON's item keys, so a prompt that stops naming them fails), and `ws review --print-prompt <name>` on an open branch shows the whole prompt.
 
 ## Change how builders are told to work

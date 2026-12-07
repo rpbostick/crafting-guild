@@ -4,10 +4,12 @@
 # Usage: chain-watch.sh [--project slug] [--arm|--disarm|--status]
 # State: runs/<slug>/chain.notified holds "<mtime>\t<status line>" already announced, so a stop with the same text
 # but a newer status file wakes again (a chain that stops, resumes and stops for the same reason).
-# A 2.x service password reaches the unit through a 0600 environment file under runs/<slug>/, named by
-# EnvironmentFile= and removed when the watchdog is disarmed. The file is a fallback, not the source: the fired wake
-# resolves the service's current password from its state file, and only an unreadable state path uses this copy. A
-# variable imported with import-environment is not there for the service that fires after a reboot.
+# runs/<slug>/chain-watch.env carries the arming tab's identity (WS_TAB_PID, WS_TAB_SLUG, OPENCODE_SESSION_ID) so the
+# fired wake reaches that tab instead of whichever tab last wrote the project's session.id and oc.* files; it also
+# carries a 2.x service password as a fallback. The unit reads it through EnvironmentFile=, and check reads it too so
+# a direct run behaves like the timer's service. The password is a fallback, not the source: the fired wake resolves
+# the service's current password from its state file, and only an unreadable state path uses this copy. A variable
+# imported with import-environment is not there for the service that fires after a reboot. --disarm removes the file.
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 slug=""; if [ "${1:-}" = --project ]; then slug="${2:?--project needs a slug}"; shift 2; fi
@@ -61,16 +63,28 @@ env_write() { # <var> <value>
     || { echo "chain-watch: cannot write $env_file; the watchdog is not armed" >&2; return 1; }
 }
 
-# Write the environment file the 2.x unit reads. The file holds the arm-time value under WS_WAKE_FALLBACK_PASSWORD: a
-# fired wake resolves the password from the service state file itself, so this copy is used only when that path is
-# unreachable. A password in the environment is carried as it stands; with neither variable set, the service's own state
-# file is the source, since nothing in the environment names its password. No password at all leaves no file and no
-# error: the watchdog still runs, and that wake may authenticate by hand.
+# Write the arming shell's tab identity into the environment file, so the fired check wakes that tab rather than the
+# one that last wrote runs/<slug>/session.id and oc.port. A shell with no live tab record and no session id writes
+# nothing; check then keeps its per-project fallback. WS_TAB_SLUG names the tab's project beside its pid.
+write_tab_env() {
+  local tab_pid
+  tab_pid=$(oc_caller_tab_pid "$SLUG" 2>/dev/null) || tab_pid=""
+  if [ -n "$tab_pid" ]; then
+    env_write WS_TAB_PID "$tab_pid" || return 1
+    env_write WS_TAB_SLUG "${WS_TAB_SLUG:-$SLUG}" || return 1
+  fi
+  [ -z "${OPENCODE_SESSION_ID:-}" ] || env_write OPENCODE_SESSION_ID "$OPENCODE_SESSION_ID" || return 1
+}
+
+# Write the 2.x service fallback into the environment file. The file holds the arm-time value under
+# WS_WAKE_FALLBACK_PASSWORD: a fired wake resolves the password from the service state file itself, so this copy is used
+# only when that path is unreachable. A password in the environment is carried as it stands; with neither variable set,
+# the service's own state file is the source, since nothing in the environment names its password. No password at all
+# leaves no password line and no error: the watchdog still runs, and that wake may authenticate by hand.
 write_password_file() {
   local value="" var
   local -a pvars
   mapfile -t pvars < <(password_vars)
-  rm -f "$env_file"
   for var in "${pvars[@]}"; do
     [ -n "${!var:-}" ] || continue
     value="${!var}"; break
@@ -80,17 +94,56 @@ write_password_file() {
   env_write WS_WAKE_FALLBACK_PASSWORD "$value"
 }
 
+# Read the environment file into this process the way systemd's EnvironmentFile= does for the unit, without shell
+# expansion: values can hold `$` or other characters a sourced file would change. A missing file is not an error; the
+# fire then uses the per-project fallback. Only the variables this script writes are accepted.
+# The tab identity is used only while that tab is live. A closed tab leaves its record behind, and a wake that kept its
+# session id would deliver to a conversation nobody has open; oc_live_tabs deletes the stale record and this leaves the
+# variables unset, so wake_session and wake_url fall back to runs/<slug>/session.id and the per-project server records.
+# Deliberate: a missing or unreadable tab record counts as closed for the same reason it cannot name a live tab.
+load_arm_env() {
+  local key value tab_pid="" tab_slug="" session_id="" fallback_password=""
+  [ -r "$env_file" ] || return 0
+  while IFS='=' read -r key value; do
+    case "$key" in
+      WS_TAB_PID) tab_pid="$value" ;;
+      WS_TAB_SLUG) tab_slug="$value" ;;
+      OPENCODE_SESSION_ID) session_id="$value" ;;
+      WS_WAKE_FALLBACK_PASSWORD) fallback_password="$value" ;;
+      *) continue ;;
+    esac
+  done < "$env_file"
+  # systemd has already put any EnvironmentFile values in this process's environment, so a stale one must be cleared
+  # as well as not assigned.
+  unset WS_TAB_PID WS_TAB_SLUG OPENCODE_SESSION_ID
+  if [ -n "$tab_pid" ] && oc_tab_live "$SLUG" "$tab_pid"; then
+    export WS_TAB_PID="$tab_pid"
+    [ -z "$tab_slug" ] || export WS_TAB_SLUG="$tab_slug"
+    [ -z "$session_id" ] || export OPENCODE_SESSION_ID="$session_id"
+  fi
+  [ -z "$fallback_password" ] || export WS_WAKE_FALLBACK_PASSWORD="$fallback_password"
+}
+
+# The client selector is not a secret, but a persistent unit cannot inherit the arming shell's environment and the user
+# manager's memory does not survive a reboot. Write it into the same 0600 environment file the unit reads, so the wake
+# this watchdog schedules launches the client the workspace names rather than `opencode` from PATH.
+write_selector() {
+  [ -n "${WS_OPENCODE_BIN:-}" ] || return 0
+  env_write WS_OPENCODE_BIN "$WS_OPENCODE_BIN"
+}
+
 arm() {
   local pass="" var
   local -a pvars
   mkdir -p "$unit_dir"
   mapfile -t pvars < <(password_vars)
   rm -f "$env_file"
+  if ! write_tab_env; then rm -f "$env_file"; return 1; fi
   if [ "$(opencode_line)" = 2 ]; then
     if ! write_password_file; then rm -f "$env_file"; return 1; fi
   else
-    # 1.x has no service state file to read, so nothing is written: a password in the environment is imported by name,
-    # as before.
+    # 1.x has no service state file to read, so no password is written: a password in the environment is imported by
+    # name, as before. The tab identity written above is still there for the unit's EnvironmentFile=.
     for var in "${pvars[@]}"; do
       if [ -n "${!var:-}" ]; then
         pass+="$var "
@@ -99,6 +152,7 @@ arm() {
       fi
     done
   fi
+  if ! write_selector; then rm -f "$env_file"; return 1; fi
   {
     echo "[Unit]"
     echo "Description=ws chain watchdog $SLUG"
@@ -148,6 +202,9 @@ check() {
     IFS=$'\t' read -r notified_mtime notified_state < "$RUNS/chain.notified" || true
   fi
   [ "$notified_mtime" = "$mtime" ] && [ "$notified_state" = "$state" ] && return 0
+  # The timer's service gets these from EnvironmentFile=; a direct check has no systemd, so it reads the same file.
+  # A missing file leaves the per-project fallback in place.
+  load_arm_env
   "$WS/bin/ws" --project "$SLUG" wake current "Chain watchdog: $state
 Read runs/$SLUG/chain.status and the end of runs/$SLUG/chain.log, then act." >/dev/null || return 1
   printf '%s\t%s' "$mtime" "$state" > "$RUNS/chain.notified"

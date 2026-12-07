@@ -28,7 +28,8 @@ for v in model budget config log title; do [ -n "${!v}" ] || die "--$v is requir
 # The version goes into the result line beside the model: a capability change is then traceable to an upgrade.
 WS_RUN_MODEL="$model"
 WS_RUN_VARIANT="$variant"
-WS_RUN_OPENCODE_VERSION=$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+ocbin=$(opencode_bin) || exit 1
+WS_RUN_OPENCODE_VERSION=$("$ocbin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 export WS_RUN_MODEL WS_RUN_VARIANT WS_RUN_OPENCODE_VERSION="${WS_RUN_OPENCODE_VERSION:-unknown}"
 helper="$WS/scripts/opencode_run.py" schema="$WS/schema/result.json"
 t0=$(date +%s%3N)
@@ -39,6 +40,10 @@ finish() { python3 -I "$helper" result "$log" "$schema" "$budget" "$(( $(date +%
 WS_RUN_EVENTS="${log%.jsonl}.events.jsonl"; [ "$WS_RUN_EVENTS" = "$log" ] && WS_RUN_EVENTS="$log.events.jsonl"
 export WS_RUN_EVENTS
 : > "$WS_RUN_EVENTS" || die "cannot write the run events file $WS_RUN_EVENTS"
+# The first request's system prompt, recorded beside the run log by the builder's system-dump plugin: what an
+# instruction set carries is then a file with character counts, not an estimate from a token total.
+WS_RUN_SYSTEM="${log%.jsonl}.system.txt"
+export WS_RUN_SYSTEM
 
 # Privacy guard: the model's display name as OpenCode's Go page writes it, then the page's verdict on it.
 display=""
@@ -55,6 +60,16 @@ echo "opencode-builder: $zdr"
 # A builder must not inherit the orchestrator's custom config: OpenCode merges it under the inline permissions
 # below, where its ask rules would wait on a prompt nobody answers and leave the run without a shell.
 unset OPENCODE_CONFIG
+# A builder's instruction set is the builder sheet, lessons/builder.md, the task and the client's own base prompt.
+# The project's opencode.json carries this installation's orchestrator files (CLAUDE.local.md, operator.local.md and
+# lessons/orchestrator*.md) in `instructions`, and the project-level AGENTS.md/CLAUDE.md carry the same brief; OpenCode
+# merges both into every request a run makes because the worktree is the project directory. A builder neither
+# dispatches, merges, plans nor asks the operator, so that text is advice for a role it does not have. Deliberate: the
+# switch drops the project config and the project-level AGENTS.md/CLAUDE.md discovery, and nothing else -- the inline
+# permissions and plugin package below, the global config, and the worktree as the working directory still apply.
+# A project whose AGENTS.md holds build conventions a builder needs would lose them; reviews keep both, since their
+# launcher does not set this.
+export OPENCODE_CONFIG_PROJECT_DISABLE=1
 # deny-guard reads WS_RUN_DENY, dispatch's deny file. Without it the plugin registers nothing, and a quoted option
 # word would pass OpenCode's own rules, so the run stops here.
 [ -s "${WS_RUN_DENY:-}" ] || die "no deny list (WS_RUN_DENY); a builder runs only under dispatch's deny rules"
@@ -93,11 +108,11 @@ run() {
     # 2.x names the variant in the model reference and has no --variant flag.
     local model_arg="$model"
     [ -n "$variant" ] && model_arg="$model#$variant"
-    WS_RUN_ID="$marker" setsid opencode run --standalone --format json --model "$model_arg" --title "$title" "$@" < /dev/null &
+    WS_RUN_ID="$marker" setsid "$ocbin" run --standalone --format json --model "$model_arg" --title "$title" "$@" < /dev/null &
   else
     local -a varargs=()
     [ -n "$variant" ] && varargs=(--variant "$variant")
-    WS_RUN_ID="$marker" setsid opencode run "${varargs[@]}" --format json --model "$model" --title "$title" "$@" < /dev/null &
+    WS_RUN_ID="$marker" setsid "$ocbin" run "${varargs[@]}" --format json --model "$model" --title "$title" "$@" < /dev/null &
   fi
   pid=$!
   python3 -I "$helper" watch "$log" "$budget" "$pid" & watcher=$!

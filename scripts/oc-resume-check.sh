@@ -6,6 +6,8 @@
 # `opencode run --attach` can return before the turn's reply arrives, so the turn is read from the session's
 # message list on the server rather than from the client's events.
 set -uo pipefail
+. "$(dirname "$0")/lib.sh"
+ocbin=$(opencode_bin) || exit 1
 model="opencode-go/deepseek-v4.1-flash"
 word="otter$RANDOM"
 dir=$(mktemp -d)
@@ -28,7 +30,7 @@ start_server() {
   local n _
   port=$(free_port) || { echo "no free port in 8790-8799" >&2; return 1; }
   n=$(ls "$dir"/server.*.log 2>/dev/null | wc -l)
-  ( cd "$dir" && exec opencode serve --port "$port" --hostname 127.0.0.1 ) > "$dir/server.$n.log" 2>&1 &
+  ( cd "$dir" && exec "$ocbin" serve --port "$port" --hostname 127.0.0.1 ) > "$dir/server.$n.log" 2>&1 &
   srv=$!
   disown "$srv" 2>/dev/null
   for _ in $(seq 1 300); do
@@ -77,7 +79,7 @@ wait_for_text() { # <port> <session> <before-count> <needle>; prints the reply t
 }
 
 start_server || exit 1
-out1=$(cd "$dir" && timeout 300 opencode run --attach "http://127.0.0.1:$port" --format json --model "$model" \
+out1=$(cd "$dir" && timeout 300 "$ocbin" run --attach "http://127.0.0.1:$port" --format json --model "$model" \
   "Remember the word $word. Reply OK." 2>"$dir/run1.err")
 sid=$(printf '%s\n' "$out1" | sed -n 's/.*"sessionID":"\([^"]*\)".*/\1/p' | head -1)
 [ -n "$sid" ] || sid=$(session_id_from_log)
@@ -93,7 +95,7 @@ for _ in $(seq 1 60); do
   sleep 0.5
 done
 [ -n "$before" ] || { echo "FAIL: cannot read session $sid from the restarted server"; exit 1; }
-(cd "$dir" && timeout 300 opencode run --attach "http://127.0.0.1:$port" --session "$sid" --format json --model "$model" \
+(cd "$dir" && timeout 300 "$ocbin" run --attach "http://127.0.0.1:$port" --session "$sid" --format json --model "$model" \
   "What word did I ask you to remember? Reply with the word only." 2>"$dir/run2.err") >/dev/null
 reply=$(wait_for_text "$port" "$sid" "$before" "$word")
 case "$reply" in

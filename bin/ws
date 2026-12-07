@@ -7,14 +7,42 @@ usage() {
   cat <<'USAGE'
 ws [--project <slug>] <command> ...   every command below takes the selected project (state/current) unless
                                        --project names another registered one
-ws <slug>                       open a Claude orchestrator session for a registered project
-ws oc <slug> [args]             open an OpenCode orchestrator session, pinned to the project, listening on the
-                                first free port from WS_OC_PORT (recorded in runs/<slug>/oc.port; a --port given is
-                                kept); 2.x sets that port on the one shared background service and restarts it with
-                                the line's instruction set, so a second 2.x session reconfigures that service for its
-                                own project and port (a 2.x wake reads the service's own url, and resolves it again
-                                when it fires, so it follows the service); --print shows the command; the alias is
-                                ws opencode
+ws <slug>                       open a Claude orchestrator session for a registered project, and select it: state/current
+                                moves unless this session is pinned by WS_PROJECT to another project
+ws --force-current <slug>       select <slug> even when this session is pinned elsewhere; a pinned session's plain
+                                `ws <slug>` names the override and leaves state/current alone
+ws oc <slug> [--force] [args]    open an OpenCode orchestrator session, pinned to the project, listening on the
+                                first free port from WS_OC_PORT (a --port given is kept); 2.x starts a private
+                                server for this session (opencode serve --port <p> --hostname 127.0.0.1, log
+                                runs/<slug>/server.log, port and password in runs/<slug>/oc.port and oc.password,
+                                pid in server.pid) and attaches the TUI with opencode --server, so two project
+                                tabs run side by side; the server stops and its records are removed when the tab
+                                exits, and a crashed tab's server is pruned on the next launch; a 2.x wake reads
+                                this session's own url and password and resolves them again when it fires;
+                                WS_OC_SESSION_SERVER=0 keeps the old shared-service path (set its port and
+                                restart it with the line's instruction set), which serves one 2.x session at a
+                                time and refuses while another project's tab (or a chat tab) is live, naming it
+                                and exiting 3, since starting would re-point that tab's session, and --force does
+                                not bypass this; a private server that fails to come up falls back to that path
+                                with one warning; --print shows the command without starting one, after the same
+                                tab check; a start records its own pid and start time in runs/<slug>/tab.<pid>, and
+                                refuses a launch while one of those tabs is still live on the same project,
+                                naming its pid and start time and exiting 3, since two tabs on one project
+                                overwrite runs/<slug>/session.id (a record whose process is gone, a zombie, or a
+                                pid another process has taken is deleted, so it never refuses a launch); a launch
+                                started from inside a session is such a tab too; --force starts a second one
+                                anyway, with the same line as a warning; the alias is ws opencode
+ws chat [<dir>] [--print]       open a conversation session with the normal tools, not a project: no brief,
+                                WS_PROJECT, plan list or project wakes; <dir> defaults to ~/chats, created if missing,
+                                and a folder inside a registered project or one of its worktrees is refused naming
+                                the project; agents/chat.md is its instruction file, and the folder's own
+                                AGENTS.md/opencode.json discovery is disabled by OPENCODE_CONFIG_PROJECT_DISABLE=1
+                                (the global config still applies); its session id is recorded under runs/chat, a
+                                start records runs/chat/tab.<pid>, and on 2.x it takes the same private server path
+                                under runs/chat (WS_OC_SESSION_SERVER=0 takes the shared service instead, where a
+                                project launch refuses while it is live and it refuses while a project tab is live,
+                                naming that tab and exiting 3, and --force does not bypass this); --print shows the
+                                command and the config it writes and records the chosen port in runs/chat/oc.port
 ws init <path> [--tests CMD] [--branch B] [--yes] [--dry-run] [--force]   register a project (and retire v1
                                 hooks if found); --dry-run shows the conf first, --force replaces an existing one after a backup
 ws list                         registered projects
@@ -29,6 +57,13 @@ ws allowance                    OpenCode Go spend, one shared weighted pool, in 
                                 counts at WS_ALLOWANCE_PRICES; past WS_ALLOWANCE_HOLD percent of the summed window
                                 total ws bench run waits, ws review-compare stops and shadow reviews are skipped;
                                 chains and dispatches warn
+ws spend [--days N] [--project <slug>] [--top N] [--json]   what OpenCode's own database says each run cost:
+                                spend and calls by day, by kind of work (review, bench, builder, orchestrator), the top
+                                runs by cost, and the median context at calls 1, 10, 25, 50, 100 and 200 across
+                                ws: sessions so a growing transcript or a cap shows; read-only and reports only
+                                (ws allowance keeps the hold), the stored cost first and WS_ALLOWANCE_PRICES only
+                                where a row stored none, and a row neither can price is named, never counted as $0;
+                                --json prints the same numbers as one object
 ws models [--save]              OpenCode models added to or removed from runs/models.snapshot, the -free ones
                                 marked; each addition points at the OpenCode Go privacy table to check and a
                                 `ws bench run <slug> --arm` to run before use; --save writes the current list
@@ -53,13 +88,30 @@ ws dispatch [flags] <name> <task-file>   run a builder (see scripts/dispatch.sh 
                                 through ws web; --agent claude needs the Claude CLI and is optional, so an
                                 OpenCode-only install leaves it out; --plain removes the result contract (no schema
                                 or result block in the prompt, no --json-schema, no result check) and nothing else:
-                                grants, deny list, budget, timeout, memory cap and the evidence runner stay; a run
+                                grants, deny list, budget, timeout, memory cap and the evidence runner stay;
+                                --allow-refused "<reason>" lets a run start over a ## Commands entry that grants
+                                nothing, and records why; without it that entry refuses the dispatch with exit 3,
+                                as --dry-run does while reporting the same check; a run
                                 whose wrapper died with no result gets one written from its branch; an arm's sheet
                                 from before the result-contract markers keeps its own contract text
 ws wait <name> [minutes]        block until the run finishes; exit 0 if its result checks out; prints the run's path
                                 audit line (runs/<slug>/<name>.path-audit.txt) when its events file exists
 ws tail <name>                  follow a run's log as readable lines
 ws runs [slug]                  runs and their results
+ws sessions [--slug <slug>] [--prune [--yes] [--older-than <days>]]
+                                the workspace's OpenCode conversations: open (a live tab, or a running turn) or orphan;
+                                --prune needs --slug and deletes only old orphans under that project's checkout, each
+                                exported to runs/<slug>/deleted-sessions/<id>.json first (child sessions go with it and are not exported); a live tab with no recorded
+                                session refuses the prune until runs/<slug>/tabs/<pid>.session is written
+ws sessions --record <pid> [<session-id>]
+                                write runs/<slug>/tabs/<pid>.session for a live tab: the caller's OPENCODE_SESSION_ID, or an
+                                id another shell knows; needed only for a 2.x project tab on the shared-service fallback,
+                                whose tool shell carries no identity; chat tabs and private-server tabs record themselves.
+                                A chat pid is recorded under runs/chat/tabs/<pid>.session (--project chat also selects it)
+ws watch [--interval N] [--once] [--serve PORT]   the live picture: each builder, review, merge, chain, bg command
+                                and preview with its phase, elapsed time, spend and last activity; the steps queued
+                                behind a chain; what waits on you. --once prints one frame and exits; --serve PORT
+                                keeps the same three sections as a page on 127.0.0.1:PORT until Ctrl-C
 ws replies [--project slug] [--last N] [--follow] [--since <time>]   the last replies saved in
                                 runs/<slug>/replies.md (default 5); --follow tails new entries
 ws review [--agent claude|opencode] [flags] <name>   review the branch; prints the verdict and the SHA to merge
@@ -70,7 +122,8 @@ ws review [--agent claude|opencode] [flags] <name>   review the branch; prints t
                                 --variant <name> runs an OpenCode review at that model variant (its reasoning effort)
                                 auto routing uses whichever client is installed (the changed files decide when both
                                 are); an OpenCode-only install also sets WS_AGENT=opencode and reviews on OpenCode,
-                                two passes unioned when WS_REVIEW_PASSES=2. Set WS_REVIEW_AGENT only to force a client
+                                two passes unioned when WS_REVIEW_PASSES=2, though a branch whose files are all
+                                Markdown reviews once unless --passes is given. Set WS_REVIEW_AGENT only to force a client
 ws review-compare [flags] <name>...   run an OpenCode review beside the Claude review on record and print verdicts,
                                 blocking counts and the findings OpenCode names within five lines
 ws review-compare --fix-first [--dry-run] [--limit N] [name[@sha]...]   use the commits Claude marked fix-first in
@@ -103,7 +156,9 @@ ws verify [--project slug] [--since YYYY-MM-DD] [--passes N] [--merge SHA] [--js
                                 ws merge runs on its own before the push; exits 1 naming each broken rule, --json prints
                                 the record
 ws teeth <name>                 check the branch tip without its non-test changes: ok (its tests fail), toothless
-                                (they pass), n/a or error; runs/<slug>/<name>.teeth.txt, chain runs it before review
+                                (they pass), n/a or error; n/a covers no test file, only test files, test setup with
+                                no test case, and only dependency manifests or lockfiles;
+                                runs/<slug>/<name>.teeth.txt, chain runs it before review
 ws merge [--no-review "<reason>"] [--no-look "<reason>"] [--allow-secret-scan "<reason>"] [--keep-evidence-all] <name> <sha>   merge a reviewed branch, test,
                                 verify its record, push, clean up; a failed test or verify undoes the merge; a reason goes
                                 in the merge subject; a visible branch with no look at its tip is refused
@@ -140,14 +195,19 @@ ws chain-watch [--arm|--disarm|--status]   the stop watchdog: a persistent timer
 ws wake <session|current> "<message>" [--at <time>|--when-chain-stops|--every <OnCalendar> [--until YYYY-MM-DD]] [--url <server>]
                                 send one message into an idle OpenCode session from a systemd timer: now, at a time,
                                 when the chain stops, or on a calendar spec repeating until a date (persistent unit
-                                files under WS_WAKE_UNIT_DIR); current is the id in runs/<slug>/session.id; the
+                                files under WS_WAKE_UNIT_DIR); current is the calling shell's own
+                                OPENCODE_SESSION_ID where the client exported one, else the id in
+                                runs/<slug>/session.id; the
                                 server is --url, else WS_WAKE_URL, else on 2.x the shared service's own url, else the
                                 port ws oc recorded, else 4096, and a default is resolved again when the wake fires;
                                 the server password is OPENCODE_SERVER_PASSWORD on 1.x and OPENCODE_PASSWORD (or
-                                OPENCODE_SERVER_PASSWORD) on 2.x, from the environment
+                                OPENCODE_SERVER_PASSWORD) on 2.x, from the environment; WS_WAKE_SEND=run keeps the
+                                1.x send on 2.x and reaches the timer like the passwords do
 ws wake list | ws wake cancel <id> | ws wake failed [--clear]   pending wakes; a recurring one shows its spec,
                                 next run and end date; cancel disables its timer and deletes both unit files;
-                                undelivered ones stay in runs/<slug>/wake.failed, and cold start names them until cleared
+                                undelivered ones stay in runs/<slug>/wake.failed, and cold start names them until
+                                cleared; a delivery that cannot start a turn (the client is detached) leaves one
+                                too, and `ws wake failed` names the re-send command
 ws bg run <name> [--wake <session|current>] [--watch <regex>]... -- <command...>
                                 run a command detached in the project's runs directory, writing
                                 runs/<slug>/bg/<name>.{pid,log,exit}; returns at once; --wake sends "bg <name>
@@ -192,6 +252,12 @@ ws bench review <slug> [--arm L] [--limit N] [--dry-run] [runs...]
                                 review runs an earlier pass left unjudged, from the replay.patch each kept, under its
                                 opaque name; writes the verdict and blocking count back (resumable); a patch that
                                 does not apply is recorded unreviewable with the reason
+ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE]
+                                score a research run that has no tests: requests, wall time and peak context from its
+                                events, the share of manifest claims with a URL and a quote, the share of rate claims
+                                naming a denominator, how many workbook rows the dump reproduces (mismatch by cell),
+                                and a ws review-doc verdict when one is on file; a missing file reads n/a with why;
+                                a run with no row is added under arm "research" (--task, --arm, --trial, --base override)
 ws bench report [--baseline L|recorded] [--runs DIR] <slug>...   quality first, then cost, per arm (agent, model,
                                 temperature, top_p, effort) and task;
                                 flags a quality drop; recorded = the corpus tasks' first runs as recorded, not replayed;
@@ -238,7 +304,14 @@ ws version                      print the era and the release date, e.g. Craftin
 USAGE
 }
 slugify() { basename "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//'; }
-proj=""; if [ "${1:-}" = "--project" ]; then proj="${2:?ws: --project needs a slug}"; shift 2; fi
+proj=""; force_current=false
+while [ $# -gt 0 ]; do
+  case "${1:-}" in
+    --project) proj="${2:?ws: --project needs a slug}"; shift 2 ;;
+    --force-current) force_current=true; shift ;;
+    *) break ;;
+  esac
+done
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ""|-h|--help|help) usage ;;
@@ -338,6 +411,9 @@ case "$cmd" in
   allowance)
     [ -n "$WS_ALLOWANCE_DB" ] || die "the allowance meter is off: WS_ALLOWANCE_DB is empty"
     allowance_py report "$@" ;;
+  spend)
+    [ -n "$WS_ALLOWANCE_DB" ] || die "the spend report is off: WS_ALLOWANCE_DB is empty"
+    spend_py ${proj:+--project "$proj"} "$@" ;;
   models) exec "$WS/scripts/models.sh" "$@" ;;
   maintenance) "$WS/scripts/maintenance.sh" ${proj:+--project "$proj"} "$@" ;;
   security-tools-install) bash "$WS/scripts/security-tools-install.sh" "$@" ;;
@@ -438,26 +514,57 @@ case "$cmd" in
     # read every project and write only its repo; it runs no cold start and does not move state/current.
     slug="$(resolve_slug "${WS_TUTOR_PROJECT:-}")" || die "set WS_TUTOR_PROJECT to the course's project (config.local.sh)"
     load_project "$slug"; cd "$PROJECT_PATH" || die "no checkout at $PROJECT_PATH"
+    unset WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
     WS_PROJECT="$slug" exec claude --name "ws tutor" "$@" ;;
   oc|opencode)
     # The short launcher: pin the project and load the orchestrator's config, without moving state/current
     # (the other session may be on another project). --print shows the command instead of starting.
+    # A chat session's folder, workspace and project-discovery disable must not follow a project session: this
+    # launcher restarts the one shared 2.x service, and the chat branch would make its brief, session id and replies
+    # chat-shaped instead of the project's. A builder's WS_RUN_EVENTS would likewise make the session's cold-start and
+    # reply-log plugins return early, so it is cleared here too.
+    unset WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE WS_RUN_EVENTS
     slug="$(resolve_slug "${1:-}")" || exit 1
     [ $# -gt 0 ] && shift
     load_project "$slug"
-    cfg="$HOME/.config/opencode/orchestrator.json"
-    [ -f "$cfg" ] || "$WS/scripts/opencode-perms.sh" >/dev/null
-    print=false; args=(); port=""; listen_given=false; prev=""
+    print=false; force=false; args=(); port=""; listen_given=false; prev=""
     for a in "$@"; do
       if [ "$a" = --print ]; then print=true; continue; fi
+      if [ "$a" = --force ]; then force=true; continue; fi
       args+=("$a")
       case "$a" in --port=*) port="${a#--port=}"; listen_given=true ;; --hostname|--hostname=*) listen_given=true ;; esac
       [ "$prev" != --port ] || { port="$a"; listen_given=true; }
       prev="$a"
     done
+    # A second tab on one project overwrites runs/<slug>/session.id and wakes armed in the first can arrive in the
+    # second, so a live tab on this project refuses the launch. Each start records its own pid and start time under
+    # runs/<slug>/ (record_tab), and this reads only those records, never the process table: on 2.x the one shared
+    # service and every child of a client carry the same WS_PROJECT, so a scan counts its own service as a peer. A
+    # launch started from inside a session is therefore a tab like any other; --force starts a second on purpose.
+    peers=$(oc_live_tabs "$slug")
+    if [ -n "$peers" ]; then
+      while IFS=$'\t' read -r peer_pid peer_started; do
+        if $force; then
+          echo "ws oc: warning: a session is already open on $slug: pid $peer_pid, started $peer_started" >&2
+        else
+          echo "ws oc: a session is already open on $slug: pid $peer_pid, started $peer_started" >&2
+        fi
+      done <<< "$peers"
+      if ! $force; then
+        echo "ws oc: use the open tab, or run ws oc $slug --force for a second one on purpose" >&2
+        exit 3
+      fi
+    fi
+    cfg="$HOME/.config/opencode/orchestrator.json"
+    [ -f "$cfg" ] || "$WS/scripts/opencode-perms.sh" >/dev/null
     line=$(opencode_line)
-    # The 2.x TUI has no --port/--hostname: it connects to the background service, whose port is set first. The
-    # service also caches the first config it reads, so ws oc restarts it with the per-line config before the TUI.
+    # Resolve the client once, so the TUI, the service commands and the per-session server all run the same binary
+    # WS_OPENCODE_BIN names. A tab that attached with a different install would be two clients on one session.
+    bin=$(opencode_bin) || exit 1
+    # A 2.x session starts its own server, so a second project's tab no longer moves this one's instructions or port.
+    # Only the shared-service fallback (WS_OC_SESSION_SERVER=0, or a private server that fails to start) carries one
+    # project's config at a time and must refuse another live tab. That refusal is inside launch_shared, after this
+    # project's config is built and before its port is set on the service.
     if [ "$line" = 2 ]; then
       tui=(); previ=""
       for a in ${args[@]+"${args[@]}"}; do
@@ -512,36 +619,113 @@ case "$cmd" in
          | del(.permission)' \
         > "$oc_cfg.tmp" || die "could not build the 2.x session config"
       mv "$oc_cfg.tmp" "$oc_cfg"
+      private=true
+      [ "${WS_OC_SESSION_SERVER:-1}" = 0 ] && private=false
       if $print; then
         printf 'cd %s\n' "$WS"
-        printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s opencode service set port %s\n' "$slug" "$oc_cfg" "$port"
-        printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s opencode service restart\n' "$slug" "$oc_cfg"
-        printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s opencode' "$slug" "$oc_cfg"
+        if $private; then
+          printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s OPENCODE_PASSWORD=<generated> %s serve --port %s --hostname 127.0.0.1\n' "$slug" "$oc_cfg" "$bin" "$port"
+          printf 'OPENCODE_PASSWORD=<generated> %s --server http://127.0.0.1:%s' "$bin" "$port"
+        else
+          printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s %s service set port %s\n' "$slug" "$oc_cfg" "$bin" "$port"
+          printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s %s service restart\n' "$slug" "$oc_cfg" "$bin"
+          printf 'WS_PROJECT=%s OPENCODE_CONFIG=%s %s' "$slug" "$oc_cfg" "$bin"
+        fi
         printf ' %s' "${tui[@]+"${tui[@]}"}"; echo; exit 0
       fi
-      command -v opencode >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
-      echo "$port" > "$WS/runs/$slug/oc.port"
+      command -v "$bin" >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
+      # The one shared 2.x service carries a single project's config at a time: a launch from another project would
+      # restart it with this project's config and re-point that live tab's session. This path is the fallback only;
+      # the per-session server needs no such refusal, because the two sessions never share a process.
+      launch_shared() {
+        local others other_project other_pid other_started svc_port svc_password
+        others=$(oc_other_project_tabs "$slug")
+        if [ -n "$others" ]; then
+          while IFS=$'\t' read -r other_project other_pid other_started; do
+            [ -n "$other_project" ] || continue
+            echo "ws oc: $other_project already has a live tab (pid $other_pid, started $other_started); ws oc refuses a launch while another tab is live, so close it first" >&2
+            if [ "$other_project" = chat ]; then
+              echo "ws oc: close the chat tab before starting $slug's session" >&2
+            else
+              echo "ws oc: if $other_project's work needs no separate session, use it in this tab with bin/ws --project $other_project" >&2
+            fi
+          done <<< "$others"
+          exit 3
+        fi
+        echo "$port" > "$WS/runs/$slug/oc.port"
+        export WS_PROJECT="$slug" OPENCODE_CONFIG="$oc_cfg"
+        # An inline config is applied after the project config, so the project's `instructions` key cannot drop the
+        # 2.x lesson this session needs. The service reads it on the restart below, not from its first-start cache.
+        OPENCODE_CONFIG_CONTENT="$(cat "$oc_cfg")"
+        export OPENCODE_CONFIG_CONTENT
+        cd "$WS" || die "no workspace at $WS"
+        # A launch from inside another tab's shell inherits that tab's identity; clear it before the service starts so
+        # the service, whose cwd is the user home, never carries a slug the plugin could record under. This tab's own
+        # identity is exported below, just before the TUI.
+        unset WS_TAB_PID WS_TAB_SLUG
+        # The service reads its config at start; a restart after setting the port is the per-run config path.
+        "$bin" service set port "$port" >/dev/null || die "opencode service set port $port failed"
+        "$bin" service restart >/dev/null || die "opencode service restart failed"
+        # The service can answer on a port other than the one asked for. Its state file is authoritative when it holds
+        # one; with no usable file the requested port recorded above stays, as a client that writes no state leaves it.
+        svc_port=$(oc_service_port) || svc_port=""
+        if [ -n "$svc_port" ] && [ "$svc_port" != "$port" ]; then
+          echo "ws oc: the service answers on $svc_port, not $port; runs/$slug/oc.port records $svc_port"
+          echo "$svc_port" > "$WS/runs/$slug/oc.port"
+        fi
+        # The service writes its password and port to its own state file; a wake scheduled from inside this session
+        # carries it only if this shell exports it. A missing file exports nothing and does not fail the session.
+        if [ -z "${OPENCODE_PASSWORD:-}" ] && [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+          # The line is already detected above, so the helper is told it instead of spawning a second
+          # `opencode --version`; that call would land between the service restart and the TUI's own start.
+          svc_password=$(WS_OPENCODE_LINE="$line" "$WS/scripts/oc-service-password.sh") || svc_password=""
+          [ -z "$svc_password" ] || export OPENCODE_PASSWORD="$svc_password"
+        fi
+        record_tab "$slug"
+        # The tab identity is exported only now, just before the TUI. The service started above keeps none: it runs
+        # in the user home, and a record written there would land under $HOME/runs, so the cold-start plugin writes
+        # no tabs/<pid>.session. A wake armed from a tool call is a child of that service, not of this TUI, so it
+        # carries no identity either and its fires keep the API send after the tab closes; `ws sessions --record
+        # <pid>` names the tab, and a wake turn that asks cannot render until its tab is open.
+        export WS_TAB_PID=$$ WS_TAB_SLUG="$slug"
+        exec "$bin" "${tui[@]+"${tui[@]}"}"
+      }
+      run="$WS/runs/$slug"
+      # A crashed tab's server record is pruned before either path starts, including the shared-service fallback:
+      # a private tab's stale oc.password would otherwise outrank the shared service at wake time. With --force a
+      # second tab on this project is live and owns those records, so it is left alone.
+      [ -n "$(oc_live_tabs "$slug")" ] || oc_prune_session_server "$run"
+      $private || launch_shared
       export WS_PROJECT="$slug" OPENCODE_CONFIG="$oc_cfg"
-      # An inline config is applied after the project config, so the project's `instructions` key cannot drop the
-      # 2.x lesson this session needs. The service reads it on the restart below, not from its first-start cache.
       OPENCODE_CONFIG_CONTENT="$(cat "$oc_cfg")"
       export OPENCODE_CONFIG_CONTENT
-      cd "$WS" || die "no workspace at $WS"
-      # The service reads its config at start; a restart after setting the port is the per-run config path.
-      opencode service set port "$port" >/dev/null || die "opencode service set port $port failed"
-      opencode service restart >/dev/null || die "opencode service restart failed"
-      # The service writes its password and port to its own state file; a wake scheduled from inside this session
-      # carries it only if this shell exports it. A missing file exports nothing and does not fail the session.
-      if [ -z "${OPENCODE_PASSWORD:-}" ] && [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
-        # The line is already detected above, so the helper is told it instead of spawning a second
-        # `opencode --version`; that call would land between the service restart and the TUI's own start.
-        svc_password=$(WS_OPENCODE_LINE="$line" "$WS/scripts/oc-service-password.sh") || svc_password=""
-        [ -z "$svc_password" ] || export OPENCODE_PASSWORD="$svc_password"
+      # Every shell and every process the client spawns inherits the tab's identity, so the cold-start plugin and a
+      # wake resolve this tab's records instead of whichever tab last wrote the per-project ones.
+      export WS_TAB_PID=$$ WS_TAB_SLUG="$slug"
+      if session_pid=$(oc_start_session_server "$run" "$port" "$oc_cfg" "$WS" "$bin"); then
+        OPENCODE_PASSWORD=$(head -n 1 "$run/oc.password")
+        export OPENCODE_PASSWORD
+        record_tab "$slug"
+        cleanup_oc() {
+          local rc=$?
+          trap - EXIT INT TERM HUP
+          oc_stop_session_server "$run" "$session_pid"
+          rm -f "$WS_TAB_RUNS_ROOT/$slug/tab.$$"
+          exit "$rc"
+        }
+        trap cleanup_oc EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM HUP
+        cd "$WS" || die "no workspace at $WS"
+        "$bin" --server "http://127.0.0.1:$port" "${tui[@]+"${tui[@]}"}"
+        exit $?
       fi
-      exec opencode "${tui[@]+"${tui[@]}"}"
+      echo "ws oc: the session server did not answer on port $port; using the shared 2.x service instead" >&2
+      launch_shared
     fi
     # The TUI opens a server only when given --port; on 1.x ws wake and ws bg --wake current send to the port
-    # recorded here, while on 2.x they read the shared service's own url first (wake_url in scripts/lib.sh).
+    # recorded here, while on 2.x a session's own server records oc.port and oc.password and a session without
+    # them falls back to the shared service's url first (wake_url in scripts/lib.sh).
     if ! $listen_given; then
       case "$WS_OC_PORT" in ''|*[!0-9]*) die "WS_OC_PORT must be a port number, not '$WS_OC_PORT' (config.sh or config.local.sh)" ;; esac
       port="$WS_OC_PORT"
@@ -560,15 +744,230 @@ case "$cmd" in
       || die "could not build the 1.x session config from $cfg"
     mv "$oc_cfg.tmp" "$oc_cfg"
     if $print; then
-      printf 'cd %s\nWS_PROJECT=%s OPENCODE_CONFIG=%s opencode' "$WS" "$slug" "$oc_cfg"
+      printf 'cd %s\nWS_PROJECT=%s OPENCODE_CONFIG=%s %s' "$WS" "$slug" "$oc_cfg" "$bin"
       printf ' %s' "${args[@]+"${args[@]}"}"; echo; exit 0
     fi
-    command -v opencode >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
+    command -v "$bin" >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
     if [ -n "$port" ]; then mkdir -p "$WS/runs/$slug"; echo "$port" > "$WS/runs/$slug/oc.port"; fi
-    cd "$WS" && WS_PROJECT="$slug" OPENCODE_CONFIG="$oc_cfg" exec opencode "${args[@]+"${args[@]}"}" ;;
+    export WS_TAB_PID=$$ WS_TAB_SLUG="$slug"
+    record_tab "$slug"
+    cd "$WS" && WS_PROJECT="$slug" OPENCODE_CONFIG="$oc_cfg" exec "$bin" "${args[@]+"${args[@]}"}" ;;
+  chat)
+    # A conversation session is not a project: no WS_PROJECT, no brief and no plan list. It runs in <dir>
+    # (default ~/chats) with agents/chat.md as its only instruction file, the same plugins and the normal
+    # tools; its session id is recorded under runs/chat. The port, service and config follow ws oc's lines.
+    dir=""; print=false; args=(); port=""; listen_given=false
+    while [ $# -gt 0 ]; do
+      case "${1:-}" in
+        --print) print=true; shift ;;
+        # --force is accepted so a caller that uses it is answered by the same live-tab guard; it does not bypass it.
+        --force) shift ;;
+        --port) [ -n "${2:-}" ] || die "ws chat: --port needs a port number"; port="$2"; listen_given=true; args+=(--port "$2"); shift 2 ;;
+        --port=*) port="${1#--port=}"; listen_given=true; args+=("$1"); shift ;;
+        -*) args+=("$1"); shift ;;
+        *) if [ -z "$dir" ]; then dir="$1"; else args+=("$1"); fi; shift ;;
+      esac
+    done
+    case "$dir" in
+      "") dir="$HOME/chats" ;;
+    esac
+    # Resolve without creating: a folder inside a project is refused before mkdir can leave a directory behind.
+    dir="$(realpath -m -- "$dir")" || die "ws chat: cannot resolve $dir"
+    # Refuse a folder inside a registered project or one of its worktrees. The path prefix catches the usual
+    # layout; the git common directory catches a worktree kept outside <project>/.worktrees/ as well.
+    for conf in "$WS"/projects/*.conf; do
+      [ -f "$conf" ] || continue
+      cslug=$(basename "$conf" .conf)
+      cpath=$( (PROJECT_PATH=""; . "$conf" >/dev/null 2>&1; printf '%s' "${PROJECT_PATH:-}") )
+      [ -n "$cpath" ] || continue
+      cpath=$(cd "$cpath" 2>/dev/null && pwd -P) || continue
+      case "$dir/" in
+        "$cpath"/*) die "ws chat: $dir is inside registered project $cslug ($cpath); choose a folder outside every project and its worktrees" ;;
+      esac
+      croot="$(worktree_root "$cpath")"
+      case "$dir/" in
+        "$croot"/*) die "ws chat: $dir is inside a worktree of registered project $cslug ($croot); choose a folder outside every project and its worktrees" ;;
+      esac
+      ccommon=$(git -C "$cpath" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      dcommon=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+      if [ -n "$ccommon" ] && [ "$ccommon" = "$dcommon" ]; then
+        die "ws chat: $dir is inside registered project $cslug ($cpath) or a worktree of it; choose a folder outside every project and its worktrees"
+      fi
+    done
+    mkdir -p "$dir" || die "ws chat: cannot create $dir"
+    dir="$(cd "$dir" && pwd -P)" || die "ws chat: no directory at $dir"
+    run="$WS/runs/chat"; mkdir -p "$run" || die "ws chat: cannot create $run"
+    cfg="$HOME/.config/opencode/orchestrator.json"
+    [ -f "$cfg" ] || "$WS/scripts/opencode-perms.sh" >/dev/null
+    line=$(opencode_line)
+    # The same resolution as ws oc: the chat TUI and any service command run the client WS_OPENCODE_BIN names.
+    bin=$(opencode_bin) || exit 1
+    # A chat session's instruction set is agents/chat.md, so a folder's own opencode.json and AGENTS.md/CLAUDE.md
+    # must not join it; the client's project-discovery switch drops both, and the global config still applies.
+    export OPENCODE_CONFIG_PROJECT_DISABLE=1
+    if [ "$line" = 2 ]; then
+      tui=(); previ=""
+      for a in ${args[@]+"${args[@]}"}; do
+        case "$a" in
+          --port=*) port="${a#--port=}"; listen_given=true ;;
+          --port) listen_given=true ;;
+          --hostname|--hostname=*) listen_given=true ;;
+          *) [ "$previ" = --port ] || [ "$previ" = --hostname ] || tui+=("$a") ;;
+        esac
+        previ="$a"
+      done
+      if ! $listen_given; then
+        case "$WS_OC_PORT" in ''|*[!0-9]*) die "WS_OC_PORT must be a port number, not '$WS_OC_PORT' (config.sh or config.local.sh)" ;; esac
+        port="$WS_OC_PORT"
+        while (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+          port=$((port + 1))
+          [ "$port" -lt $((WS_OC_PORT + 100)) ] || die "no free port in $WS_OC_PORT..$port for the OpenCode server (WS_OC_PORT)"
+        done
+      fi
+      oc_cfg="$run/oc.config.json"
+      # The instruction set is agents/chat.md: the project's opencode.json, AGENTS.md and lessons are not read,
+      # because the launch exports OPENCODE_CONFIG_PROJECT_DISABLE=1. The permission block keeps the orchestrator's
+      # tools, opens every path to reading and to shell commands, and leaves edits to the chat folder; the same
+      # plugins keep the reply log and session record working.
+      jq -n --slurpfile org "$cfg" --arg ws "$WS" --arg chat "$dir" --arg instr "$WS/agents/chat.md" \
+        --argjson plugins "$(oc_plugins_json 2)" '
+        (($org[0].permissions // []) | if type == "array" and length > 0 then . else [{"action": "*", "resource": "*", "effect": "allow"}] end) as $base
+        | $org[0]
+        | .instructions = [$instr]
+        | .plugins = $plugins
+        | del(.plugin)
+        | (if (.permission | type) == "object" then
+             .permissions = (
+               [{"action": "*", "resource": "*", "effect": "allow"}]
+               + (if (.permission.task // "") != "" then [{"action": "subagent", "resource": "*", "effect": .permission.task}] else [] end)
+               + (if (.permission.external_directory | type) == "object"
+                  then (.permission.external_directory | to_entries | map({"action": "external_directory", "resource": .key, "effect": .value}))
+                  else [] end)
+               + (if (.permission.bash | type) == "object"
+                  then (.permission.bash | to_entries | map({"action": "shell", "resource": .key, "effect": .value}))
+                  else [] end)
+               + (if (.permission.edit | type) == "object"
+                  then ([{"action": "edit", "resource": "*", "effect": "allow"}]
+                        + (.permission.edit | to_entries | map({"action": "edit", "resource": .key, "effect": .value})))
+                  else [] end))
+           else . end)
+        | (if (.mcp | type) == "object"
+           then .mcp = {servers: (.mcp | with_entries(.value = (.value | if has("enabled") then .disabled = (.enabled | not) | del(.enabled) else . end)))}
+           else del(.mcp) end)
+        | del(.permission)
+        | .permissions = ((.permissions // $base) + [
+            {"action": "external_directory", "resource": "*", "effect": "allow"},
+            {"action": "edit", "resource": "*", "effect": "deny"},
+            {"action": "edit", "resource": ($chat + "/**"), "effect": "allow"}
+          ])' > "$oc_cfg.tmp" || die "could not build the chat session config"
+      mv "$oc_cfg.tmp" "$oc_cfg"
+      private=true
+      [ "${WS_OC_SESSION_SERVER:-1}" = 0 ] && private=false
+      # Deliberate: --print records the chosen port too, so the command it prints can be checked against
+      # runs/chat/oc.port without starting a session.
+      echo "$port" > "$run/oc.port"
+      if $print; then
+        printf 'cd %s\n' "$dir"
+        printf 'unset WS_PROJECT WS_RUN_EVENTS\n'
+        if $private; then
+          printf 'OPENCODE_CONFIG=%s OPENCODE_CONFIG_PROJECT_DISABLE=1 WS_CHAT_DIR=%s WS_CHAT_WORKSPACE=%s OPENCODE_PASSWORD=<generated> %s serve --port %s --hostname 127.0.0.1\n' "$oc_cfg" "$dir" "$WS" "$bin" "$port"
+          printf 'OPENCODE_PASSWORD=<generated> %s --server http://127.0.0.1:%s' "$bin" "$port"
+        else
+          printf 'OPENCODE_CONFIG=%s OPENCODE_CONFIG_PROJECT_DISABLE=1 WS_CHAT_DIR=%s WS_CHAT_WORKSPACE=%s %s service set port %s\n' "$oc_cfg" "$dir" "$WS" "$bin" "$port"
+          printf 'OPENCODE_CONFIG=%s OPENCODE_CONFIG_PROJECT_DISABLE=1 WS_CHAT_DIR=%s WS_CHAT_WORKSPACE=%s %s service restart\n' "$oc_cfg" "$dir" "$WS" "$bin"
+          printf 'OPENCODE_CONFIG=%s OPENCODE_CONFIG_PROJECT_DISABLE=1 WS_CHAT_DIR=%s WS_CHAT_WORKSPACE=%s %s' "$oc_cfg" "$dir" "$WS" "$bin"
+        fi
+        printf ' %s' "${tui[@]+"${tui[@]}"}"; echo; exit 0
+      fi
+      command -v "$bin" >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
+      unset WS_PROJECT WS_RUN_EVENTS
+      export OPENCODE_CONFIG="$oc_cfg" WS_CHAT_DIR="$dir" WS_CHAT_WORKSPACE="$WS"
+      OPENCODE_CONFIG_CONTENT="$(cat "$oc_cfg")"; export OPENCODE_CONFIG_CONTENT
+      # The shared-service fallback keeps the one-service refusal: a chat launch there restarts the service on the
+      # chat config and re-points a live project tab's session. The per-session server needs no refusal.
+      launch_shared() {
+        local others other_project other_pid other_started svc_password
+        others=$(oc_other_project_tabs chat)
+        if [ -n "$others" ]; then
+          while IFS=$'\t' read -r other_project other_pid other_started; do
+            [ -n "$other_project" ] || continue
+            echo "ws chat: $other_project already has a live tab (pid $other_pid, started $other_started); ws chat refuses a launch while a project tab is live, so close it first" >&2
+            echo "ws chat: close the $other_project tab before starting a chat session" >&2
+          done <<< "$others"
+          exit 3
+        fi
+        cd "$dir" || die "ws chat: no directory at $dir"
+        # The plugin runs in the service process, which takes its environment from this restart: export the tab
+        # identity before it so the plugin records this tab's session under tabs/<pid>.session.
+        export WS_TAB_PID=$$ WS_TAB_SLUG=chat
+        "$bin" service set port "$port" >/dev/null || die "opencode service set port $port failed"
+        "$bin" service restart >/dev/null || die "opencode service restart failed"
+        if [ -z "${OPENCODE_PASSWORD:-}" ] && [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+          svc_password=$(WS_OPENCODE_LINE="$line" "$WS/scripts/oc-service-password.sh") || svc_password=""
+          [ -z "$svc_password" ] || export OPENCODE_PASSWORD="$svc_password"
+        fi
+        record_tab chat
+        exec "$bin" "${tui[@]+"${tui[@]}"}"
+      }
+      # A crashed chat tab's server record is pruned before either path starts, including the shared-service
+      # fallback: a private tab's stale oc.password would otherwise outrank the shared service at wake time. A live
+      # chat tab owns those records, so it is left alone.
+      [ -n "$(oc_live_tabs chat)" ] || oc_prune_session_server "$run"
+      $private || launch_shared
+      export WS_TAB_PID=$$ WS_TAB_SLUG=chat
+      if session_pid=$(oc_start_session_server "$run" "$port" "$oc_cfg" "$dir" "$bin"); then
+        OPENCODE_PASSWORD=$(head -n 1 "$run/oc.password")
+        export OPENCODE_PASSWORD
+        record_tab chat
+        cleanup_chat() {
+          local rc=$?
+          trap - EXIT INT TERM HUP
+          oc_stop_session_server "$run" "$session_pid"
+          rm -f "$WS_TAB_RUNS_ROOT/chat/tab.$$"
+          exit "$rc"
+        }
+        trap cleanup_chat EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM HUP
+        cd "$dir" || die "ws chat: no directory at $dir"
+        "$bin" --server "http://127.0.0.1:$port" "${tui[@]+"${tui[@]}"}"
+        exit $?
+      fi
+      echo "ws chat: the session server did not answer on port $port; using the shared 2.x service instead" >&2
+      launch_shared
+    fi
+    if ! $listen_given; then
+      case "$WS_OC_PORT" in ''|*[!0-9]*) die "WS_OC_PORT must be a port number, not '$WS_OC_PORT' (config.sh or config.local.sh)" ;; esac
+      port="$WS_OC_PORT"
+      while (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; do
+        port=$((port + 1))
+        [ "$port" -lt $((WS_OC_PORT + 100)) ] || die "no free port in $WS_OC_PORT..$port for the OpenCode server (WS_OC_PORT)"
+      done
+      args=(--port "$port" --hostname 127.0.0.1 ${args[@]+"${args[@]}"})
+    fi
+    oc_cfg="$run/oc.config.1x.json"
+    jq --argjson plugins "$(oc_plugins_json 1)" --arg instr "$WS/agents/chat.md" --arg chat "$dir" '
+      .plugin = $plugins
+      | del(.plugins)
+      | .instructions = [$instr]
+      | .permission = ((.permission // {}) + {
+          external_directory: ((.permission.external_directory // {}) + {"*": "allow"}),
+          edit: ((.permission.edit // {}) + {"*": "deny", ($chat + "/**"): "allow"})
+        })' "$cfg" > "$oc_cfg.tmp" || die "could not build the chat session config from $cfg"
+    mv "$oc_cfg.tmp" "$oc_cfg"
+    echo "$port" > "$run/oc.port"
+    if $print; then
+      printf 'cd %s\nunset WS_PROJECT WS_RUN_EVENTS\nOPENCODE_CONFIG=%s OPENCODE_CONFIG_PROJECT_DISABLE=1 WS_CHAT_DIR=%s WS_CHAT_WORKSPACE=%s %s' "$dir" "$oc_cfg" "$dir" "$WS" "$bin"
+      printf ' %s' "${args[@]+"${args[@]}"}"; echo; exit 0
+    fi
+    command -v "$bin" >/dev/null || die "opencode not found; install it, or start Claude with: ws <slug>"
+    unset WS_PROJECT WS_RUN_EVENTS
+    export OPENCODE_CONFIG="$oc_cfg" WS_CHAT_DIR="$dir" WS_CHAT_WORKSPACE="$WS"
+    export WS_TAB_PID=$$ WS_TAB_SLUG=chat
+    record_tab chat
+    cd "$dir" && exec "$bin" "${args[@]+"${args[@]}"}" ;;
   # exec: rolling the workspace back rewrites bin/ws too, and bash reads a running script from disk.
   rollback) exec "$WS/scripts/rollback.sh" ${proj:+--project "$proj"} "$@" ;;
-  check) "$WS/scripts/check-result.sh" ${proj:+--project "$proj"} "$@" ;;
   chain)
     # The chain runs detached in its own systemd scope (as builders do), so closing the session that started it
     # stops only this wait, not the chain. Run `ws chain-wait` from a new session to wait on it again.
@@ -587,7 +986,7 @@ case "$cmd" in
     # 5 when the status still says running or waiting but the pid file is gone: that chain died without recording it.
     load_project "$proj"
     while pid_file_alive "$RUNS/chain.pid"; do sleep "${WS_CHAIN_POLL:-15}"; done
-    grep -E "review at|merged \(|STOP|fix round|carried|chain (start|done)" "$RUNS/chain.log" 2>/dev/null | tail -20
+    grep -E "review at|merged \(|STOP|fix round|carried|chain (start|done)|^FAIL|^      fix:" "$RUNS/chain.log" 2>/dev/null | tail -20
     st=$(cat "$RUNS/chain.status" 2>/dev/null || echo "no status")
     dead=$(chain_dead_line "$RUNS"); [ -z "$dead" ] || { echo "$dead"; exit 5; }
     echo "status: $st"
@@ -668,9 +1067,11 @@ case "$cmd" in
     # shellcheck disable=SC2045  # newest first; run names have no spaces
     for f in $(ls -t "$RUNS"/*.result.txt "$RUNS"/*.pid 2>/dev/null); do
       n=$(basename "$f"); n="${n%.result.txt}"; n="${n%.pid}"
-      case "$n" in serve-*) continue ;; esac
+      case "$n" in serve-*|*.review|*.merge) continue ;; esac
       case "$f" in *.pid) pid_file_alive "$f" && echo "  $n: RUNNING (pid $(cut -d' ' -f1 "$f"))" ;; *) echo "  $n: $(head -n1 "$f" | cut -c1-100)  [$(tail -n1 "$f" | cut -c1-60)]" ;; esac
     done ;;
+  sessions) "$WS/scripts/sessions-list.sh" ${proj:+--project "$proj"} "$@" ;;
+  watch) "$WS/scripts/watch.sh" ${proj:+--project "$proj"} "$@" ;;
   serve)
     load_project "$proj"; [ -n "$PREVIEW_CMD" ] || die "no PREVIEW_CMD in projects/$SLUG.conf"
     sub="${1:-}"
@@ -703,6 +1104,7 @@ case "$cmd" in
   *)
     # die inside $(...) ends only the subshell: without the exit, an unknown word opened a session on the pinned project.
     slug="$(resolve_slug "$cmd")" || exit 1; load_project "$slug"
-    echo "$slug" > "$WS/state/current"
+    select_current "$slug" "$($force_current && echo force)"
+    unset WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
     cd "$WS" && WS_PROJECT="$slug" exec claude --add-dir "$PROJECT_PATH" --name "ws $slug" "$@" ;;
 esac

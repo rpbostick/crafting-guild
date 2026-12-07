@@ -57,6 +57,7 @@ function withHookDomain() {
     ctx: {
       options: { denyFile },
       tool: { hook: async (name, callback) => ((registered[name] = callback), { dispose() {} }) },
+      session: { hook: async (name, callback) => ((registered[name] = callback), { dispose() {} }) },
     },
   };
 }
@@ -97,6 +98,27 @@ const passed = [
 ];
 for (const command of passed) await runShell("shell", command);
 await runShell("read", `python3 "-c" 1`);
+
+// The system dump: one plain-text file per run with the first request's system parts, and the request untouched.
+const { default: SystemDump } = await import(pathToFileURL(join(dirname(denyGuardPath), "system-dump.js")).href);
+assert.equal(SystemDump.id, "cg.system-dump", "the system dump has a stable id");
+const dumpFile = join(temp, "first-request.system.txt");
+process.env.WS_RUN_SYSTEM = dumpFile;
+const dumpHooks = {};
+await SystemDump.setup({ session: { hook: async (name, callback) => ((dumpHooks[name] = callback), { dispose() {} }) } });
+assert.equal(typeof dumpHooks.context, "function", "the system dump registers the context hook");
+const request = [{ type: "text", text: "SYSTEM-ALPHA" }, { type: "text", text: "SYSTEM-BETA" }];
+await dumpHooks.context({ sessionID: "ses_dump", system: request });
+assert.deepEqual(request.map((part) => part.text), ["SYSTEM-ALPHA", "SYSTEM-BETA"], "the dump leaves the request unchanged");
+const dumped = readFileSync(dumpFile, "utf8");
+assert.match(dumped, /^# system prompt of the first request: session=ses_dump parts=2 chars=23$/m, "the header counts the parts");
+assert.ok(dumped.includes("SYSTEM-ALPHA") && dumped.includes("SYSTEM-BETA"), "both parts are in the file");
+await dumpHooks.context({ sessionID: "ses_dump", system: [{ type: "text", text: "SYSTEM-SECOND" }] });
+assert.equal(readFileSync(dumpFile, "utf8"), dumped, "only the first request is written");
+delete process.env.WS_RUN_SYSTEM;
+const noFileHooks = {};
+await SystemDump.setup({ session: { hook: async (name, callback) => ((noFileHooks[name] = callback), { dispose() {} }) } });
+assert.deepEqual(Object.keys(noFileHooks), [], "with no file named it registers nothing");
 
 function eventSource() {
   const queue = [];

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run one builder on one task, headless, in its own worktree on branch agent/<name>.
 # Usage: dispatch.sh [--project slug] [--budget USD] [--model M] [--effort E] [--timeout 90m]
-#                    [--temperature T] [--top-p P] [--allow "Bash(cmd *)"]... [--dry-run] [--print-prompt]
-#                    [--names-ok] [--base <sha>] [--instructions <dir>] [--input <file>]... [--plain]
+#                    [--temperature T] [--top-p P] [--allow "Bash(cmd *)"]... [--allow-refused "<reason>"]
+#                    [--dry-run] [--print-prompt] [--names-ok] [--base <sha>] [--instructions <dir>]
+#                    [--input <file>]... [--plain]
 #                    [--research] [--agent claude|opencode] <name> <task-file>
 # --research grants the client's web tools (WebFetch/webfetch, WebSearch/websearch), subagents (Task/subagent) and
 # the research fetch/claim/quality scripts, which it copies into the worktree's .ws-evidence/tools/, to that one run,
@@ -34,7 +35,11 @@
 # lands in <name>.result.txt.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
+# A builder is a project job: a chat session's folder, workspace or project-discovery disable must not follow it into
+# its cold start, plugins or client.
+unset WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
 slug="" budget="$WS_DEFAULT_BUDGET" model="$WS_MODEL" effort="$WS_EFFORT" tmo="" dry=false show_prompt=false names_ok=false from="" instr=""; extra=() inputs=()
+allow_refused="" allow_refused_set=false
 temperature="" top_p=""; agent="$WS_AGENT" model_flag=false
 plain=false; plain_args=(); research=false
 while [ $# -gt 0 ]; do
@@ -48,6 +53,7 @@ while [ $# -gt 0 ]; do
     --top-p) top_p="$2"; shift 2 ;;
     --timeout) tmo="$2"; shift 2 ;;
     --allow) extra+=("$2"); shift 2 ;;
+    --allow-refused) allow_refused="$2"; allow_refused_set=true; shift 2 ;;
     --plain) plain=true; plain_args=(--plain); shift ;;
     --research) research=true; shift ;;
     --dry-run) dry=true; shift ;;
@@ -62,11 +68,25 @@ while [ $# -gt 0 ]; do
 done
 name="${1:?usage: dispatch.sh [flags] <name> <task-file>}"; task="${2:?missing task file}"
 [ $# -gt 2 ] && die "flags go before the name; ignored would be: ${*:3}"
+$allow_refused_set && [ -z "$allow_refused" ] && die "--allow-refused needs a reason: say why the dispatch may run commands no grant covers"
 case "$agent" in
   claude) ;;
   opencode) $model_flag || model="$WS_OPENCODE_MODEL"; case "$model" in */*) ;; *) die "--agent opencode takes a provider/model ID for --model, not '$model'" ;; esac ;;
   *) die "unknown agent '$agent' (claude or opencode)" ;;
 esac
+[ "$agent" = opencode ] && opencode_bin >/dev/null
+# The context cap is OpenCode's compaction threshold. The client's `buffer` is the room kept free below the model's
+# window, so the cap becomes window - cap; empty leaves the generated config untouched. A cap with a Claude builder
+# would be silently ignored, so it is refused here instead.
+build_cap="${WS_BUILDER_CONTEXT_CAP-}"
+build_window="${WS_BUILDER_CONTEXT_WINDOW:-1000000}"
+if [ -n "$build_cap" ]; then
+  [ "$agent" = opencode ] || die "WS_BUILDER_CONTEXT_CAP is OpenCode's compaction cap; it does not apply to --agent claude"
+  case "$build_cap" in *[!0-9]*) die "WS_BUILDER_CONTEXT_CAP takes a token count, not '$build_cap'" ;; esac
+  case "$build_window" in *[!0-9]*) die "WS_BUILDER_CONTEXT_WINDOW takes a token count, not '$build_window'" ;; esac
+  [ "$build_cap" -gt 0 ] || die "WS_BUILDER_CONTEXT_CAP must be positive"
+  [ "$build_window" -gt "$build_cap" ] || die "WS_BUILDER_CONTEXT_CAP ($build_cap) must be below WS_BUILDER_CONTEXT_WINDOW ($build_window)"
+fi
 # OpenCode takes effort as a model variant. An unknown one fails here, with the model's list, rather than after
 # OpenCode has started without the reasoning the caller asked for. 2.x has no verbose model listing and no
 # --variant: the name is passed in the model reference as provider/model#variant, so it is checked by the provider.
@@ -131,99 +151,6 @@ fi
 wt="$(worktree_dir "$name")"; br="$(branch_of "$name")"
 if pid_file_alive "$RUNS/$name.pid"; then die "a run named $name is still going (pid $(cat "$RUNS/$name.pid"))"; fi
 
-# Worktree: create on a fresh branch from the main branch, or reuse an existing one (a resume).
-fresh_wt=false fresh_br=false
-if [ ! -d "$wt" ]; then
-  fresh_wt=true
-  wroot="$(worktree_root "$PROJECT_PATH")"; wrel="${wroot#"$PROJECT_PATH"/}"
-  case "$wrel" in ''|/*|"$wroot") die "worktree_root must be inside the project: $wroot is not under $PROJECT_PATH" ;; esac
-  mkdir -p "$WT_ROOT"
-  excl="$(git -C "$PROJECT_PATH" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
-  for e in "$wrel" .ws-evidence; do grep -qx "$e" "$excl" 2>/dev/null || echo "$e" >> "$excl"; done
-  if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$br"; then
-    git -C "$PROJECT_PATH" worktree add -q "$wt" "$br"
-  else
-    git -C "$PROJECT_PATH" worktree add -q -b "$br" "$wt" "$start_point"; fresh_br=true
-  fi
-  # Share gitignored environments and data with the main checkout instead of rebuilding them.
-  for src in "$PROJECT_PATH"/.venv "$PROJECT_PATH"/node_modules "$PROJECT_PATH"/*/.venv "$PROJECT_PATH"/*/node_modules; do
-    [ -d "$src" ] || continue
-    rel="${src#"$PROJECT_PATH"/}"; [ -e "$wt/$rel" ] && continue
-    mkdir -p "$(dirname "$wt/$rel")"; ln -s "$src" "$wt/$rel"
-  done
-  if [ -f "$PROJECT_PATH/.worktree-links" ]; then
-    while IFS= read -r rel; do
-      case "$rel" in ''|'#'*) continue ;; /*|*..*) note "skipping .worktree-links entry '$rel'"; continue ;; esac
-      [ -e "$PROJECT_PATH/$rel" ] && [ ! -e "$wt/$rel" ] && { mkdir -p "$(dirname "$wt/$rel")"; ln -s "$PROJECT_PATH/$rel" "$wt/$rel"; }
-    done < "$PROJECT_PATH/.worktree-links"
-  fi
-  # A package.json dependency "file:../<sibling>" resolves one level wrong from .worktrees/; link the sibling in.
-  if [ -f "$PROJECT_PATH/package.json" ]; then
-    for sib in $(grep -o '"file:\.\./[^"/]*"' "$PROJECT_PATH/package.json" | sed 's/"file:\.\.\///;s/"//'); do
-      [ -d "$PROJECT_PATH/../$sib" ] && [ ! -e "$WT_ROOT/$sib" ] && ln -s "$(cd "$PROJECT_PATH/.." && pwd)/$sib" "$WT_ROOT/$sib" && note "linked sibling $sib into $WT_ROOT"
-    done
-  fi
-  note "worktree $wt on $br"
-else
-  note "reusing worktree $wt ($(git -C "$wt" status --short | wc -l) uncommitted files)"
-fi
-mkdir -p "$wt/.ws-evidence"   # untracked; logs and renders go here, never into the branch (ws merge keeps it under runs/)
-for i in ${inputs[@]+"${inputs[@]}"}; do cp "$i" "$wt/.ws-evidence/" && note "input $(basename "$i") copied into .ws-evidence/"; done
-# A research run's index scripts run from the worktree's own .ws-evidence/tools/, so their grants name a path the
-# builder may read and where nothing depends on the project carrying a copy. Untracked, never committed.
-if $research; then
-  for f in research-fetch.py research-claims.py research-quality.py research_index.py; do
-    [ -f "$WS/scripts/$f" ] || die "no research script scripts/$f"
-    mkdir -p "$wt/.ws-evidence/tools"; cp "$WS/scripts/$f" "$wt/.ws-evidence/tools/$f"
-  done
-  chmod +x "$wt/.ws-evidence/tools/research-fetch.py" "$wt/.ws-evidence/tools/research-claims.py" \
-    "$wt/.ws-evidence/tools/research-quality.py"
-fi
-
-# An instructions directory (a bench arm) may carry maps and stage contracts beside the sheet and lessons; the
-# builder runs in this worktree and cannot read the arm folder, so copy them to a folder it can. Rebuilt on every
-# start and resume, so a changed arm never leaves an earlier file behind. Untracked evidence, never committed.
-arm_note=""
-if [ -n "$instr" ]; then
-  arm_files=()
-  while IFS= read -r rel; do
-    case "$rel" in agents/*|lessons/*) continue ;; esac
-    arm_files+=("$rel")
-  done < <(cd "$instr" && find . -type f -printf '%P\n' | LC_ALL=C sort)
-  arm_dir="$wt/.ws-evidence/given/arm"
-  rm -rf "$arm_dir"
-  if [ ${#arm_files[@]} -gt 0 ]; then
-    for rel in "${arm_files[@]}"; do
-      mkdir -p "$arm_dir/$(dirname "$rel")"
-      cp "$instr/$rel" "$arm_dir/$rel"
-    done
-    arm_list=$(printf '%s, ' "${arm_files[@]}"); arm_list="${arm_list%, }"
-    arm_note="
-Arm files for this run are in \`.ws-evidence/given/arm/\` ($arm_list); read them as the sheet says."
-  fi
-fi
-
-# WORKTREE_ENV (KEY=value lines) goes into WORKTREE_ENV_FILE in the worktree, for tests that read their
-# environment from a file (Vite's loadEnv reads .env.local): builders cannot run `env VAR=... <cmd>`.
-if [ ${#WORKTREE_ENV[@]} -gt 0 ] || [ -n "$WORKTREE_ENV_FILE" ]; then
-  refuse() { if $fresh_wt; then git -C "$PROJECT_PATH" worktree remove --force "$wt"; $fresh_br && git -C "$PROJECT_PATH" branch -q -D "$br"; fi; die "$1"; }
-  [ -n "$WORKTREE_ENV_FILE" ] || refuse "WORKTREE_ENV is set in projects/$SLUG.conf but WORKTREE_ENV_FILE is not"
-  [ ${#WORKTREE_ENV[@]} -gt 0 ] || refuse "WORKTREE_ENV_FILE is set in projects/$SLUG.conf but WORKTREE_ENV has no lines"
-  case "$WORKTREE_ENV_FILE" in /*|*..*) refuse "WORKTREE_ENV_FILE '$WORKTREE_ENV_FILE' must be a path inside the worktree" ;; esac
-  for line in "${WORKTREE_ENV[@]}"; do
-    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || refuse "WORKTREE_ENV line '$line' is not KEY=value"
-    case "$line" in *$'\n'*) refuse "WORKTREE_ENV line '${line%%$'\n'*}...' has an embedded newline" ;; esac
-  done
-  # Deliberate: an ignored file only, so the values (machine paths) are never committed from the branch.
-  git -C "$wt" check-ignore -q -- "$WORKTREE_ENV_FILE" || refuse "$WORKTREE_ENV_FILE is not git-ignored in $wt; add it to the project's .gitignore before dispatching"
-  envf="$wt/$WORKTREE_ENV_FILE" want="$(printf '%s\n' "${WORKTREE_ENV[@]}")"
-  if [ -e "$envf" ] && [ "$(cat "$envf")" != "$want" ]; then
-    keep="$wt/.ws-evidence/$(basename "$WORKTREE_ENV_FILE").before-$(date -u +%Y%m%dT%H%M%SZ)"; cp "$envf" "$keep"
-    echo "ws: warning: $WORKTREE_ENV_FILE in the worktree had other content; replaced from projects/$SLUG.conf, the old file is at $keep" >&2
-  fi
-  mkdir -p "$(dirname "$envf")"; printf '%s\n' "$want" > "$envf"
-fi
-
 # Grant: edit inside the worktree, read anything, commit on this branch, run the project's tests. No push, no config.
 TOOLS=(Read Grep Glob "Edit(./**)"
   "Bash(git status*)" "Bash(git diff*)" "Bash(git log*)" "Bash(git show*)" "Bash(git rev-parse*)" "Bash(git ls-files*)"
@@ -231,11 +158,17 @@ TOOLS=(Read Grep Glob "Edit(./**)"
   "Bash(git add *)" "Bash(git commit *)" "Bash(git branch --show-current)" "Bash(git checkout -- *)"
   "Bash(git restore *)" "Bash(git clean -f -- *)" "Bash(git ls-tree*)" "Bash(git check-ignore*)" "Bash(stat *)" "Bash(sha256sum *)" "Bash(file *)"
   "Bash(git rm *)" "Bash(git mv *)" "Bash(ls *)" "Bash(cat *)" "Bash(grep *)" "Bash(wc *)" "Bash(head *)" "Bash(tail *)"
-  "Bash(mkdir *)" "Bash(cp *)" "Bash(chmod *)" "Bash(expr *)" "Bash(date *)" "Bash(diff *)" "Bash(bash -n *)" "Bash(git grep *)" "Bash(pwd)" "Bash(find *)" "Bash(sed *)" "Bash(which *)"
-  # Read-only probes builders still lost turns to: sort and test, the shell's true, a printed sqlite version, and
-  # the branch listing narrowed by --contains. test, true and the version and branch listings write nothing;
-  # sort writes a file with -o/--output and runs a program with --compress-program, so those are denied below.
+  "Bash(mkdir *)" "Bash(cp *)" "Bash(chmod *)" "Bash(expr *)" "Bash(date *)" "Bash(diff *)" "Bash(bash -n *)" "Bash(git grep *)" "Bash(pwd)" "Bash(find *)" "Bash(sed *)" "Bash(awk *)" "Bash(which *)"
+  # Read-only probes builders still lost turns to: sort, awk and test, the shell's true, a printed sqlite version,
+  # and the branch listing narrowed by --contains. test, true and the version and branch listings write nothing;
+  # sort writes a file with -o/--output and runs a program with --compress-program, so those are denied below. awk
+  # can write through a shell redirection and run a program with system() or a pipe, the same breadth `find -exec`
+  # and `sed`'s e command already carry; it is granted for the report arithmetic builders kept losing turns on.
   "Bash(sort *)" "Bash(sort)" "Bash(test *)" "Bash(true)" "Bash(sqlite3 --version)"
+  # Read-only git and filter forms the 2026-12-05 audit counted as denials: history and object reads, the tag list,
+  # the verbose branch list, and cut. The writing forms stay refused (`git tag`, `git branch`) since only these
+  # spellings are granted.
+  "Bash(git rev-list*)" "Bash(git cat-file*)" "Bash(git tag --list*)" "Bash(git branch -vv)" "Bash(cut *)"
   "Bash(git branch --contains *)" "Bash(git branch -a --contains *)"
   # Read-only probes the audit found builders denied: command lookup, printed versions, jq, echo and a syntax
   # compile. The versions are listed, not `* --version`: that leading wildcard also runs a script ending in it.
@@ -249,7 +182,11 @@ TOOLS=(Read Grep Glob "Edit(./**)"
   # the CPU count and its load. None of the four writes, installs, signals, runs another program from an option or
   # reads a file's contents, so granting the command and its options cannot widen the rest of the list. `df` and
   # `du` take a path the command line names, as `cat`, `ls` and `find` already do.
-  "Bash(free *)" "Bash(df *)" "Bash(nproc)" "Bash(uptime)")
+  "Bash(free *)" "Bash(df *)" "Bash(nproc)" "Bash(uptime)"
+  # The builder sheet's before-answer precheck reads the branch and its evidence and writes nothing. It is granted
+  # by the workspace's absolute path, like bin/ws-run: a builder's worktree is of the project repo and holds no
+  # scripts/precheck.sh, and the script resolves the project from the pin dispatch sets.
+  "Bash($WS/scripts/precheck.sh *)")
 [ -z "$from" ] && TOOLS+=("Bash(git merge $PROJECT_BRANCH)" "Bash(git merge $PROJECT_BRANCH --no-edit)")
 [ -n "$TEST_CMD" ] && TOOLS+=("Bash($TEST_CMD)" "Bash($TEST_CMD *)")
 # Per-project extras from projects/<slug>.conf (EXTRA_TOOLS), then this dispatch's --allow flags.
@@ -295,10 +232,10 @@ bare_shell_grant() {
     *) return 1 ;;
   esac
 }
-shellless=(); keep=()
-for t in "${TOOLS[@]}"; do if bare_shell_grant "$t"; then shellless+=("$t"); else keep+=("$t"); fi; done
+shellless=(); kept_tools=()
+for t in "${TOOLS[@]}"; do if bare_shell_grant "$t"; then shellless+=("$t"); else kept_tools+=("$t"); fi; done
 if [ ${#shellless[@]} -gt 0 ]; then
-  TOOLS=("${keep[@]}")
+  TOOLS=("${kept_tools[@]}")
   slist=$(printf '%s, ' "${shellless[@]}"); slist=${slist%, }
   note "not granted (a shell needs a named command): $slist"
 fi
@@ -396,10 +333,14 @@ for d in "${interpreter_deny[@]}"; do DENY+=("Bash($d)" "Bash(*/$d)"); done
 # prohibition itself would grant it ("No `pip`" would grant pip). A verb between the prohibition and the command
 # ("never run", "do not use") must not defeat the drop; one sentence can forbid several commands ("Never run `a`
 # or `b` for real"), and a command outside the prohibition on the same line ("`grep *`, but never `rm`") is
-# still granted.
+# still granted. The same filter reads the task body, so the body warning cannot be provoked by a prohibition.
+drop_forbidden() {
+  sed -E 's/\b([Nn]o|[Nn]ever|[Nn]ot|[Dd]o +[Nn]ot|[Dd]on'\''t)( (plain|a bare|any))?( (run|use|call|start))? `[^`]*`(( *, *((or|and|nor) +)?| +(or|and|nor) +)`[^`]*`)*//g'
+}
 section=$(awk '/^## Commands/{f=1; next} /^## /{f=0} f' "$task")
+body=$(awk '/^## Commands/{f=1; next} /^## /{f=0} !f' "$task")
 all_cmds=$(printf '%s\n' "$section" | grep -o '`[^`]*`' | tr -d '`' | sed 's/^ *//' || true)
-cmds=$(printf '%s\n' "$section" | sed -E 's/\b([Nn]o|[Nn]ever|[Nn]ot|[Dd]o +[Nn]ot|[Dd]on'\''t)( (plain|a bare|any))?( (run|use|call|start))? `[^`]*`(( *, *((or|and|nor) +)?| +(or|and|nor) +)`[^`]*`)*//g' | grep -o '`[^`]*`' | tr -d '`' | sed 's/^ *//' || true)
+cmds=$(printf '%s\n' "$section" | drop_forbidden | grep -o '`[^`]*`' | tr -d '`' | sed 's/^ *//' || true)
 # The grant name for a backticked command: its first word, or the first two when the second narrows a tool
 # that carries subcommands (npx, npm, node, python3, python, git).
 grant_name() {
@@ -482,12 +423,21 @@ matches_rule() {
 # dispatch's output and in the builder's prompt, with the shape that would run instead: a task naming a command
 # nobody can run looks complete and loses a turn to the silent denial.
 refusals=()
+# An entry the task itself forbids in `## Commands` is warned about but is not a grant gap: the task already says
+# not to run it, so it must not stop the dispatch or tell the reader to grant it.
+forbidden_refusals=()
 declare -A refused_seen=()
 refuse_entry() { # <entry> <why, and what to run instead>
   local entry="$1" why="$2"
   [ -n "${refused_seen[$entry]:-}" ] && return
   refused_seen[$entry]=1
   refusals+=("$entry"$'\t'"$why")
+}
+refuse_forbidden_entry() { # <entry> <why, and what to do instead>
+  local entry="$1" why="$2"
+  [ -n "${refused_seen[$entry]:-}" ] && return
+  refused_seen[$entry]=1
+  forbidden_refusals+=("$entry"$'\t'"$why")
 }
 # A grant pattern, added once to the derived list.
 derive() {
@@ -658,7 +608,7 @@ while IFS= read -r c; do
   fi
   derive "$pat"
 done <<< "$cmds"
-[ ${#derived[@]} -gt 0 ] && { TOOLS+=("${derived[@]}"); note "grants from ## Commands: ${derived[*]}"; }
+[ ${#derived[@]} -gt 0 ] && TOOLS+=("${derived[@]}")
 # A command the filter removed was forbidden by the task, but not necessarily unrunnable: a default grant
 # (Bash(git add *)) or a broader grant from another entry (Bash(npm run*) for `npm run deploy`) can still cover
 # it. Reporting "not granted" then would claim the sentence narrowed the grants while the command stays
@@ -677,7 +627,7 @@ while IFS= read -r c; do
     case " ${covered[*]} " in *" $entry "*) ;; *) covered+=("$entry") ;; esac
     continue
   fi
-  refuse_entry "$c" "the task itself forbids it in ## Commands, so no grant is derived; name it only if the task really needs it, and say so in open_questions"
+  refuse_forbidden_entry "$c" "the task itself forbids it in ## Commands, so no grant is derived; remove it or move it to \`## Leave alone\`"
 done <<< "$all_cmds"
 if [ ${#covered[@]} -gt 0 ]; then
   covlist=$(printf '%s, ' "${covered[@]}"); covlist=${covlist%, }
@@ -688,11 +638,95 @@ if [ ${#refusals[@]} -gt 0 ]; then
     note "not granted: \`${r%%$'\t'*}\`: ${r#*$'\t'}"
   done
 fi
-# Both commands in a compound entry can be granted and the call is still denied as one Bash call. Say it at
-# dispatch: the audit found the denied-call class the most recurrent defect, and a lost turn is silent.
-if printf '%s\n' "$cmds" | grep -qE '(\|\||&&|\||;)'; then
-  note "warning: a ## Commands entry looks compound (|, &&, ||, ;); builders run one command per call, so split it"
+# The task's own prohibition is a warning, not a refusal: it changes no grant and must not stop the dispatch.
+if [ ${#forbidden_refusals[@]} -gt 0 ]; then
+  for r in "${forbidden_refusals[@]}"; do
+    note "not granted: \`${r%%$'\t'*}\`: ${r#*$'\t'}"
+  done
 fi
+# A refusal is decisive: a dispatch that starts with an ungranted command loses turns to silent denials, so it
+# stops before any worktree, branch or run record exists. --allow-refused records a deliberate exception, and a
+# dry run reports the same check with exit 3 after writing its grant files, so a planner can gate a task on it.
+# Only the grants-nothing loop can stop a dispatch; a command the task itself forbids is warned about above.
+entry_count=$(printf '%s\n' "$all_cmds" | grep -c . || true)
+refused_count=${#refusals[@]}
+refused_total=$(( ${#refusals[@]} + ${#forbidden_refusals[@]} ))
+dry_refused=false
+if [ "$refused_count" -gt 0 ]; then
+  refused_names=()
+  for r in "${refusals[@]}"; do refused_names+=("${r%%$'\t'*}"); done
+  refused_list=$(printf '%s, ' "${refused_names[@]}"); refused_list=${refused_list%, }
+  if $allow_refused_set; then
+    note "allowed refused commands: $allow_refused: $refused_list"
+  else
+    note "refused: $refused_count of $entry_count commands in ## Commands grant nothing; grant each in EXTRA_TOOLS, name a runnable form, or pass --allow-refused \"<reason>\""
+    if $dry; then
+      dry_refused=true
+    else
+      exit 3
+    fi
+  fi
+fi
+grants_list=""
+[ ${#derived[@]} -gt 0 ] && grants_list="${derived[*]}"
+note "grants from ## Commands: ${grants_list:+$grants_list }($entry_count entries, $refused_total refused)"
+# ## Commands is the only place a grant comes from, so a command the task's prose tells the builder to run would be
+# denied at run time. The body is read the same way as the section: backticked spans whose first word is a shell
+# command, minus one the prohibition drops, minus one a derived or base grant already runs. The warning changes no
+# grant and does not stop the dispatch.
+body_cmds=$(printf '%s\n' "$body" | drop_forbidden | grep -o '`[^`]*`' | tr -d '`' | sed 's/^ *//' || true)
+body_shells=" bash sh node npm npx python3 python jq git sed awk grep ls cat stat sha256sum file head tail sort uniq diff cut tr find cp mkdir touch make cargo go npm pytest jest curl wget ws-run "
+body_ungranted=()
+declare -A body_seen=()
+while IFS= read -r c; do
+  [ -n "$c" ] || continue
+  # shellcheck disable=SC2086  # word splitting under set -f is intended: one command string becomes its words
+  set -f; set -- $c; set +f; w1="${1:-}"
+  case "$body_shells" in *" $w1 "*) ;; *) continue ;; esac
+  n=$(grant_name "$c") || continue
+  covered_by_grant "$c" "$n" && continue
+  [ -n "${body_seen[$c]:-}" ] && continue
+  body_seen[$c]=1
+  body_ungranted+=("$c")
+done <<< "$body_cmds"
+if [ ${#body_ungranted[@]} -gt 0 ]; then
+  shown=("${body_ungranted[@]:0:5}")
+  ulist=$(printf '%s; ' "${shown[@]}"); ulist=${ulist%; }
+  more=""
+  [ ${#body_ungranted[@]} -gt 5 ] && more=" (+$(( ${#body_ungranted[@]} - 5 )) more)"
+  note "the task body runs commands its ## Commands does not grant: $ulist$more — add each to ## Commands"
+fi
+# Both commands in a chain can be granted and the call is still denied as one Bash call. Say it at dispatch, one
+# line per chain entry: the audit found the denied-call class the most recurrent defect, and a lost turn is silent.
+# An operator inside a quoted argument (`grep "a && b"`) is data, not a second command.
+has_chain_operator() {
+  local text="$1" i ch quote="" prev="" escaped=false
+  for ((i = 0; i < ${#text}; i++)); do
+    ch="${text:i:1}"
+    if $escaped; then escaped=false; continue; fi
+    if [ "$ch" = '\' ] && [ "$quote" != "'" ]; then escaped=true; continue; fi
+    if [ -n "$quote" ]; then
+      [ "$ch" = "$quote" ] && quote=""
+      prev="$ch"
+      continue
+    fi
+    case "$ch" in
+      "'"|'"') quote="$ch" ;;
+      ';'|'|') return 0 ;;
+      '&') [ "$prev" = '&' ] && return 0 ;;
+    esac
+    prev="$ch"
+  done
+  return 1
+}
+chain_entries=()
+while IFS= read -r c; do
+  [ -n "$c" ] || continue
+  has_chain_operator "$c" && chain_entries+=("$c")
+done <<< "$cmds"
+for c in ${chain_entries[@]+"${chain_entries[@]}"}; do
+  note "warning: \`$c\` is a chain: one command per entry; a chain is granted as a single entry, so a later part is not granted on its own"
+done
 # A task whose text names WebSearch or WebFetch gets the tool without --research, as it always has; without a grant
 # it is denied silently. "WebSearch", "web search" and "web-search" all count (research tasks are written in prose).
 # The flag is what tells a run to use the web, adds subagents and the index scripts and loads the research sheet; it
@@ -703,6 +737,100 @@ grep -qiE '\bweb[ -]?fetch\b' "$task" && add_tool "WebFetch"
 if ! grep -q "^## Prior art" "$task" && ! grep -q "Track: light" "$task" && ! grep -q -i -E "research only|no code" "$task"; then
   echo "ws: warning: $task has no ## Prior art section (what existing software it reuses, or why nothing fits)" >&2
 fi
+# Worktree: create on a fresh branch from the main branch, or reuse an existing one (a resume). It is made only
+# after every ## Commands entry was checked, so a refused dispatch leaves no worktree or branch behind.
+fresh_wt=false fresh_br=false
+if [ ! -d "$wt" ]; then
+  fresh_wt=true
+  wroot="$(worktree_root "$PROJECT_PATH")"; wrel="${wroot#"$PROJECT_PATH"/}"
+  case "$wrel" in ''|/*|"$wroot") die "worktree_root must be inside the project: $wroot is not under $PROJECT_PATH" ;; esac
+  mkdir -p "$WT_ROOT"
+  excl="$(git -C "$PROJECT_PATH" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+  for e in "$wrel" .ws-evidence; do grep -qx "$e" "$excl" 2>/dev/null || echo "$e" >> "$excl"; done
+  if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$br"; then
+    git -C "$PROJECT_PATH" worktree add -q "$wt" "$br"
+  else
+    git -C "$PROJECT_PATH" worktree add -q -b "$br" "$wt" "$start_point"; fresh_br=true
+  fi
+  # Share gitignored environments and data with the main checkout instead of rebuilding them.
+  for src in "$PROJECT_PATH"/.venv "$PROJECT_PATH"/node_modules "$PROJECT_PATH"/*/.venv "$PROJECT_PATH"/*/node_modules; do
+    [ -d "$src" ] || continue
+    rel="${src#"$PROJECT_PATH"/}"; [ -e "$wt/$rel" ] && continue
+    mkdir -p "$(dirname "$wt/$rel")"; ln -s "$src" "$wt/$rel"
+  done
+  if [ -f "$PROJECT_PATH/.worktree-links" ]; then
+    while IFS= read -r rel; do
+      case "$rel" in ''|'#'*) continue ;; /*|*..*) note "skipping .worktree-links entry '$rel'"; continue ;; esac
+      [ -e "$PROJECT_PATH/$rel" ] && [ ! -e "$wt/$rel" ] && { mkdir -p "$(dirname "$wt/$rel")"; ln -s "$PROJECT_PATH/$rel" "$wt/$rel"; }
+    done < "$PROJECT_PATH/.worktree-links"
+  fi
+  # A package.json dependency "file:../<sibling>" resolves one level wrong from .worktrees/; link the sibling in.
+  if [ -f "$PROJECT_PATH/package.json" ]; then
+    for sib in $(grep -o '"file:\.\./[^"/]*"' "$PROJECT_PATH/package.json" | sed 's/"file:\.\.\///;s/"//'); do
+      [ -d "$PROJECT_PATH/../$sib" ] && [ ! -e "$WT_ROOT/$sib" ] && ln -s "$(cd "$PROJECT_PATH/.." && pwd)/$sib" "$WT_ROOT/$sib" && note "linked sibling $sib into $WT_ROOT"
+    done
+  fi
+  note "worktree $wt on $br"
+else
+  note "reusing worktree $wt ($(git -C "$wt" status --short | wc -l) uncommitted files)"
+fi
+mkdir -p "$wt/.ws-evidence"   # untracked; logs and renders go here, never into the branch (ws merge keeps it under runs/)
+for i in ${inputs[@]+"${inputs[@]}"}; do cp "$i" "$wt/.ws-evidence/" && note "input $(basename "$i") copied into .ws-evidence/"; done
+# A research run's index scripts run from the worktree's own .ws-evidence/tools/, so their grants name a path the
+# builder may read and where nothing depends on the project carrying a copy. Untracked, never committed.
+if $research; then
+  for f in research-fetch.py research-claims.py research-quality.py research_index.py; do
+    [ -f "$WS/scripts/$f" ] || die "no research script scripts/$f"
+    mkdir -p "$wt/.ws-evidence/tools"; cp "$WS/scripts/$f" "$wt/.ws-evidence/tools/$f"
+  done
+  chmod +x "$wt/.ws-evidence/tools/research-fetch.py" "$wt/.ws-evidence/tools/research-claims.py" \
+    "$wt/.ws-evidence/tools/research-quality.py"
+fi
+
+# An instructions directory (a bench arm) may carry maps and stage contracts beside the sheet and lessons; the
+# builder runs in this worktree and cannot read the arm folder, so copy them to a folder it can. Rebuilt on every
+# start and resume, so a changed arm never leaves an earlier file behind. Untracked evidence, never committed.
+arm_note=""
+if [ -n "$instr" ]; then
+  arm_files=()
+  while IFS= read -r rel; do
+    case "$rel" in agents/*|lessons/*) continue ;; esac
+    arm_files+=("$rel")
+  done < <(cd "$instr" && find . -type f -printf '%P\n' | LC_ALL=C sort)
+  arm_dir="$wt/.ws-evidence/given/arm"
+  rm -rf "$arm_dir"
+  if [ ${#arm_files[@]} -gt 0 ]; then
+    for rel in "${arm_files[@]}"; do
+      mkdir -p "$arm_dir/$(dirname "$rel")"
+      cp "$instr/$rel" "$arm_dir/$rel"
+    done
+    arm_list=$(printf '%s, ' "${arm_files[@]}"); arm_list="${arm_list%, }"
+    arm_note="
+Arm files for this run are in \`.ws-evidence/given/arm/\` ($arm_list); read them as the sheet says."
+  fi
+fi
+
+# WORKTREE_ENV (KEY=value lines) goes into WORKTREE_ENV_FILE in the worktree, for tests that read their
+# environment from a file (Vite's loadEnv reads .env.local): builders cannot run `env VAR=... <cmd>`.
+if [ ${#WORKTREE_ENV[@]} -gt 0 ] || [ -n "$WORKTREE_ENV_FILE" ]; then
+  refuse() { if $fresh_wt; then git -C "$PROJECT_PATH" worktree remove --force "$wt"; $fresh_br && git -C "$PROJECT_PATH" branch -q -D "$br"; fi; die "$1"; }
+  [ -n "$WORKTREE_ENV_FILE" ] || refuse "WORKTREE_ENV is set in projects/$SLUG.conf but WORKTREE_ENV_FILE is not"
+  [ ${#WORKTREE_ENV[@]} -gt 0 ] || refuse "WORKTREE_ENV_FILE is set in projects/$SLUG.conf but WORKTREE_ENV has no lines"
+  case "$WORKTREE_ENV_FILE" in /*|*..*) refuse "WORKTREE_ENV_FILE '$WORKTREE_ENV_FILE' must be a path inside the worktree" ;; esac
+  for line in "${WORKTREE_ENV[@]}"; do
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || refuse "WORKTREE_ENV line '$line' is not KEY=value"
+    case "$line" in *$'\n'*) refuse "WORKTREE_ENV line '${line%%$'\n'*}...' has an embedded newline" ;; esac
+  done
+  # Deliberate: an ignored file only, so the values (machine paths) are never committed from the branch.
+  git -C "$wt" check-ignore -q -- "$WORKTREE_ENV_FILE" || refuse "$WORKTREE_ENV_FILE is not git-ignored in $wt; add it to the project's .gitignore before dispatching"
+  envf="$wt/$WORKTREE_ENV_FILE" want="$(printf '%s\n' "${WORKTREE_ENV[@]}")"
+  if [ -e "$envf" ] && [ "$(cat "$envf")" != "$want" ]; then
+    env_keep="$wt/.ws-evidence/$(basename "$WORKTREE_ENV_FILE").before-$(date -u +%Y%m%dT%H%M%SZ)"; cp "$envf" "$env_keep"
+    echo "ws: warning: $WORKTREE_ENV_FILE in the worktree had other content; replaced from projects/$SLUG.conf, the old file is at $env_keep" >&2
+  fi
+  mkdir -p "$(dirname "$envf")"; printf '%s\n' "$want" > "$envf"
+fi
+
 # The evidence runner (bin/ws-run) checks each command against these same Bash grants and denials, read from
 # files the builder cannot edit, so wrapping a command in it grants nothing new.
 RUN_GRANTS="$RUNS/$name.grants"
@@ -720,7 +848,7 @@ fi
 # The same refused entries dispatch printed, just above the task: a builder that tries one loses a turn and gets
 # nothing back. Each line names the shape that would run instead.
 refused_note=""
-if [ ${#refusals[@]} -gt 0 ]; then
+if [ ${#refusals[@]} -gt 0 ] || [ ${#forbidden_refusals[@]} -gt 0 ]; then
   # A plain run answers no contract, so it has no open_questions field to point at; it says so when it stops instead.
   if $plain; then refused_tail="say so when you stop"; else refused_tail="say so in \`open_questions\`"; fi
   refused_note="
@@ -728,9 +856,25 @@ if [ ${#refusals[@]} -gt 0 ]; then
 This task names commands you are not granted; each line says what would run instead. Do not run one: a refused
 call costs a turn and returns nothing. Use the named shape, and when none fits what the task needs, $refused_tail
 rather than retrying."
-  for r in "${refusals[@]}"; do
+  for r in "${refusals[@]}" "${forbidden_refusals[@]}"; do
     refused_note+="
 - \`${r%%$'\t'*}\`: ${r#*$'\t'}"
+  done
+fi
+# A registered project's own AGENTS.md and CLAUDE.md state conventions its builds follow. The builder launcher drops
+# the project-level discovery with the rest of the project config (OPENCODE_CONFIG_PROJECT_DISABLE), and in this
+# workspace those files are the orchestrator brief, so dispatch carries a project's copies itself and never this
+# workspace's. Only PROJECT_PATH is read: the builder's worktree holds the same files as its own checkout, and is not
+# read a second time. AGENTS.md comes first, as OpenCode prefers it when both exist; each text sits under a heading
+# that names its file, so a run's log shows where it came from.
+project_brief=""
+if [ "$(cd "$PROJECT_PATH" && pwd -P)" != "$(cd "$WS" && pwd -P)" ]; then
+  for brief in "$PROJECT_PATH/AGENTS.md" "$PROJECT_PATH/CLAUDE.md"; do
+    [ -f "$brief" ] || continue
+    project_brief+="
+
+# Project conventions from \`$brief\`
+$(cat "$brief")"
   done
 fi
 # A plain run answers no result contract, so the sheet's own contract paragraphs (between the markers) are dropped
@@ -779,11 +923,12 @@ $sheet_text$research_note
 $(cat "$WS/checklist.md")
 
 # Lessons from earlier runs
-$(lessons_for builder "$agent")
+$(lessons_for builder "$agent")$project_brief
 
 # Project
 Main branch: $PROJECT_BRANCH. Project test command: ${TEST_CMD:-none configured}. The merge gate runs it on the merged tree; you do not. Run only the test files that cover what you changed, with the same runners, from the worktree root, in the foreground.
 Evidence: run every check you will cite (test files, typecheck, render scripts) through the evidence runner, one command per call: \`$WS/bin/ws-run <label> <command> [args...]\` (for example \`$WS/bin/ws-run before-frames npx jest --runInBand test/a.test.ts\`). That line is the runner's whole usage; do not read \`bin/ws-run\` from the main checkout. It runs the command in the foreground, saves .ws-evidence/<label>.log ending in the real exit code, and adds a row to .ws-evidence/runs.tsv; use a label that says before or after the change. Do not write your own run-and-log scripts. Save every other log and render under .ws-evidence/ in the worktree root (it is untracked and the reviewer reads it there). Commit code, tests and docs; commit a render only when the task asks for one.
+Precheck: before you answer, run \`$WS/scripts/precheck.sh $name\` — the workspace's own script, named by absolute path so a builder whose worktree holds no copy can run it; it reads this branch and its evidence and writes nothing. The sheet says what to fix from its output.
 Dependencies: \`node_modules\` (and \`.venv\`) may be a link to the main checkout, outside the worktree, so Bash \`cat\`, \`ls\`, \`grep\` and \`stat\` on paths inside it are denied; read them with the Read, Grep and Glob tools, which are allowed there.
 Paths: work inside \`$wt\` and read files from it. The main checkout at \`$PROJECT_PATH\` is outside the worktree, so every read there (the read tool and Bash \`cat\`/\`find\`/\`sed\`) is denied; your worktree is the full checkout of the same branch, so read the same path under it.$links_note$arm_note
 Files: delete a tracked file with \`git rm <path>\` and an untracked one (a scratch test, a probe) with \`git clean -f -- <path>\`; bring a file back from a commit with \`git restore --source=<ref> -- <path>\`. Plain \`rm\`, \`mv\`, \`git checkout <ref> -- <path>\`, \`git stash\` and \`git reset\` are not granted.
@@ -809,6 +954,15 @@ if [ "$agent" = opencode ]; then
   [ -n "$temperature" ] && sampling+=(--temperature "$temperature")
   [ -n "$top_p" ] && sampling+=(--top-p "$top_p")
   WS_SANDBOX="$WS_SANDBOX" python3 -I "$WS/scripts/opencode_run.py" config --line "$(opencode_line)" ${sampling[@]+"${sampling[@]}"} "${TOOLS[@]}" "${dargs[@]}" > "$oc_config" || die "could not build the OpenCode config"
+  if [ -n "$build_cap" ]; then
+    build_buffer=$((build_window - build_cap))
+    # Deliberate: the client's compaction.buffer is the room kept free below the model's context window, so this is
+    # window - cap, not cap itself; that is the setting that makes automatic compaction run at the cap.
+    jq --argjson buffer "$build_buffer" '. + {compaction: ((.compaction // {}) + {buffer: $buffer})}' "$oc_config" > "$oc_config.tmp" \
+      || die "could not write WS_BUILDER_CONTEXT_CAP into $oc_config"
+    mv "$oc_config.tmp" "$oc_config"
+    note "context cap $build_cap tokens: compaction buffer $build_buffer of a $build_window-token window"
+  fi
   variant_args=()
   [ -n "$variant" ] && variant_args=(--variant "$variant")
   printf '%s\n' "$prompt" > "$oc_prompt"
@@ -829,13 +983,14 @@ if $dry; then
   # A dry run leaves nothing behind: a worktree (and branch) it made goes again, so a later dispatch branches from
   # the main branch as it is then. One that existed before (a resume) stays.
   if $fresh_wt; then git -C "$PROJECT_PATH" worktree remove --force "$wt"; $fresh_br && git -C "$PROJECT_PATH" branch -q -D "$br"; fi
+  if $dry_refused; then exit 3; fi
   exit 0
 fi
 
 if [ "$agent" = opencode ]; then allowance_warn "$model"; fi
 # Previous run's files move aside; this run's log, pid and task record are written fresh.
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-for ext in jsonl result.txt task.txt events.jsonl serve.log path-audit.txt; do [ -e "$RUNS/$name.$ext" ] && mv "$RUNS/$name.$ext" "$RUNS/$name.$stamp.$ext"; done
+for ext in jsonl result.txt task.txt events.jsonl serve.log path-audit.txt system.txt; do [ -e "$RUNS/$name.$ext" ] && mv "$RUNS/$name.$ext" "$RUNS/$name.$stamp.$ext"; done
 # The Claude Code version goes into the run record, so a capability change is traceable to an upgrade.
 claude_version=""
 if [ "$agent" = claude ]; then
@@ -845,13 +1000,22 @@ fi
 start_sha=$(git -C "$wt" rev-parse HEAD); echo "since=$start_sha" >> "$RUNS/$name.task.txt"
 # Memory cap: the run gets its own systemd scope, so a runaway script is killed alone (OOMPolicy=continue
 # keeps the builder alive to see it) instead of the kernel taking out the editor the session runs in.
+# Deliberate: MemoryHigh is the soft limit, so a run that merely grows (a suite with parallel cases) is throttled
+# and reclaimed instead of killed; MemoryMax stays the hard stop for a true runaway. A little swap is the valve
+# between them: a transient spike pages out rather than ending the run. A hard Max with no swap is what killed
+# three suite runs on 2026-12-04/05.
 cap=() mem="uncapped"
 if [ -n "$WS_BUILDER_MEM" ] && systemd-run --user --scope --quiet true >/dev/null 2>&1; then
-  cap=(systemd-run --user --scope --quiet -p "MemoryMax=$WS_BUILDER_MEM" -p MemorySwapMax=0 -p OOMPolicy=continue --unit "ws-$SLUG-$name-$stamp" --description "ws builder $SLUG/$name"); mem="$WS_BUILDER_MEM"
+  cap=(systemd-run --user --scope --quiet -p "MemoryMax=$WS_BUILDER_MEM" -p OOMPolicy=continue)
+  [ -n "${WS_BUILDER_MEM_HIGH:-}" ] && cap+=(-p "MemoryHigh=$WS_BUILDER_MEM_HIGH")
+  cap+=(-p "MemorySwapMax=${WS_BUILDER_SWAP_MAX:-1G}" --unit "ws-$SLUG-$name-$stamp" --description "ws builder $SLUG/$name")
+  mem="$WS_BUILDER_MEM (high ${WS_BUILDER_MEM_HIGH:-none}, swap ${WS_BUILDER_SWAP_MAX:-1G})"
 fi
 (
   cd "$wt"
-  WS_RUN_GRANTS="$RUN_GRANTS" WS_RUN_DENY="$RUN_DENY" "${cap[@]}" timeout --kill-after=30s "$tmo" "${cmd[@]}" < /dev/null > "$RUNS/$name.jsonl" 2>&1
+  # Pin the builder to its own project: the sheet's precheck resolves the project with no --project flag, and the
+  # dispatching shell can be pinned to another one (a bench of a second project, for instance).
+  WS_PROJECT="$SLUG" WS_RUN_GRANTS="$RUN_GRANTS" WS_RUN_DENY="$RUN_DENY" "${cap[@]}" timeout --kill-after=30s "$tmo" "${cmd[@]}" < /dev/null > "$RUNS/$name.jsonl" 2>&1
   rc=$?
   # One ledger row per Claude run that reached the client; a dispatch refused before it started writes none.
   if [ "$agent" = claude ] && [ "$rc" -ne 127 ]; then

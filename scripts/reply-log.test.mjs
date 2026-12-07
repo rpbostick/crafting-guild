@@ -47,6 +47,16 @@ test("the reply-log plugin writes one banner and one dated entry per reply", asy
     await empty["experimental.text.complete"]({ messageID: "m3" }, emptyOut);
     assert.equal(emptyOut.text, "   ", "an empty reply is left unchanged");
 
+    process.env.WS_CHAT_DIR = join(tempRoot, "chat-dir");
+    process.env.WS_CHAT_WORKSPACE = tempRoot;
+    const chat = await ReplyLogPlugin({ directory: join(tempRoot, "elsewhere") }, { now: clock("2026-11-09T11:44:00Z") });
+    const chatOut = { text: "chat reply" };
+    await chat["experimental.text.complete"]({ messageID: "mchat" }, chatOut);
+    assert.equal(readFileSync(join(tempRoot, "runs", "chat", "replies.md"), "utf8"),
+      "## 2026-11-09 11:44 UTC\n\nchat reply\n\n", "a chat session saves under runs/chat");
+    delete process.env.WS_CHAT_DIR;
+    delete process.env.WS_CHAT_WORKSPACE;
+
     process.env.WS_RUN_EVENTS = join(tempRoot, "builder.events.jsonl");
     const skipped = await ReplyLogPlugin({ directory: tempRoot }, { now: clock("2026-11-09T11:43:00Z") });
     assert.deepEqual(skipped, {}, "a builder's run-events file gives the plugin no hooks");

@@ -10,7 +10,7 @@ slug="${WS_PROJECT:-$(cat "$WS/state/current" 2>/dev/null)}"; [ -n "$slug" ] || 
 RUNS="$WS/runs/$slug"; now=$(date +%s); out=()
 for pidf in "$RUNS"/*.pid; do
   [ -f "$pidf" ] || continue
-  n=$(basename "$pidf" .pid); [[ $n == serve-* ]] && continue
+  n=$(basename "$pidf" .pid); case "$n" in serve-*|chain|*.review|*.merge) continue ;; esac
   pid_file_alive "$pidf" || continue
   el=$(( now - $(stat -c %Y "$pidf") ))
   last=$(stat -c %Y "$RUNS/$n.jsonl" 2>/dev/null || echo "$now"); idle=$(( now - last ))

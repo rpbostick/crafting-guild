@@ -75,8 +75,9 @@ fi
 echo "ask-run: $zdr"
 
 # The read-only config must not be merged under the orchestrator's custom config, whose ask rules would wait on a
-# prompt nobody answers.
-unset OPENCODE_CONFIG
+# prompt nobody answers. A chat session's folder, workspace and project-config disable must not follow it either,
+# or the ask reads the chat path and drops the project config.
+unset OPENCODE_CONFIG WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
 line=$(opencode_line)
 if [ "$line" = 2 ]; then
   # 2.x discovers `.opencode/plugins/` and `opencode.json` from the run's directory, so a run inside the asked
@@ -99,7 +100,8 @@ else
   run_args=(run --pure --format json --model "$model")
 fi
 WS_RUN_MODEL="$model"
-WS_RUN_OPENCODE_VERSION=$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+ocbin=$(opencode_bin) || exit 1
+WS_RUN_OPENCODE_VERSION=$("$ocbin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 export WS_RUN_MODEL WS_RUN_OPENCODE_VERSION="${WS_RUN_OPENCODE_VERSION:-unknown}"
 t0=$(date +%s%3N)
 pid=""
@@ -110,7 +112,7 @@ opencode_prompt_args "$prompt"
 [ -z "$session" ] || run_args+=(--session "$session")
 run_args+=(--title "ws:$SLUG:ask:$name")
 # One OpenCode call with the budget watched across the whole log; stdin closed, or `opencode run` waits on it.
-setsid opencode "${run_args[@]}" "${OPENCODE_PROMPT_ARGS[@]}" < /dev/null > "$log" 2>&1 &
+setsid "$ocbin" "${run_args[@]}" "${OPENCODE_PROMPT_ARGS[@]}" < /dev/null > "$log" 2>&1 &
 pid=$!
 python3 -I "$helper" watch "$log" "$budget" "$pid" & watcher=$!
 wait "$pid"

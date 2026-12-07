@@ -48,6 +48,11 @@ run_bg() {
   name_ok "$name" || die "invalid bg name '$name' (letters, digits, dot, underscore and dash only)"
   wake=$(resolve_wake "$wake") || exit 1
   check_session "$wake"
+  # A detached command that exits silently waits for the next cold start to be found; an idle session can be told
+  # through --wake. No session id means no one to tell, so a scripted caller stays quiet.
+  if [ -z "$wake" ] && [ -s "$RUNS/session.id" ]; then
+    echo "ws bg run: no --wake given, so nothing will tell you when this exits; add --wake current" >&2
+  fi
   for pat in ${watches[@]+"${watches[@]}"}; do check_regex "$pat"; done
   mkdir -p "$BG"
   pidf="$BG/$name.pid"; logf="$BG/$name.log"; exitf="$BG/$name.exit"

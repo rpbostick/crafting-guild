@@ -4,7 +4,7 @@ WS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The settings config.sh lets the environment override (written there as ${VAR-default}): a value set in the
 # environment wins over config.sh and config.local.sh alike, so a test can run with the bench hours off or on
 # the agent it expects.
-ws_env=$(declare -p WS_BENCH_HOURS WS_BENCH_OUTSIDE WS_MERGE_TEST_TIMEOUT WS_AGENT WS_REVIEW_AGENT WS_REVIEW_PASSES WS_REVIEW_SHADOW WS_ASK_MODEL WS_ASK_BUDGET WS_ASK_PROMPTS WS_WAITING_RE WS_ORCHESTRATOR_OPENCODE WS_MEMORY_DIR WS_MEMORY_CAP WS_ALLOWANCE_LIMITS WS_ALLOWANCE_PRICES WS_ALLOWANCE_HOLD WS_ALLOWANCE_STARTS WS_ALLOWANCE_DB WS_CLAUDE_DAY_CAP WS_DISK_FLOOR_GB 2>/dev/null | sed 's/^declare -[a-z-]*/declare -gx/' || true)
+ws_env=$(declare -p WS_BENCH_HOURS WS_BENCH_OUTSIDE WS_MERGE_TEST_TIMEOUT WS_AGENT WS_REVIEW_AGENT WS_REVIEW_PASSES WS_REVIEW_SHADOW WS_ASK_MODEL WS_ASK_BUDGET WS_ASK_PROMPTS WS_WAITING_RE WS_ORCHESTRATOR_OPENCODE WS_MEMORY_DIR WS_MEMORY_CAP WS_ALLOWANCE_LIMITS WS_ALLOWANCE_PRICES WS_ALLOWANCE_HOLD WS_ALLOWANCE_STARTS WS_ALLOWANCE_DB WS_CLAUDE_DAY_CAP WS_DISK_FLOOR_GB WS_SESSION_DB WS_SESSION_ACTIVE_MIN WS_OPENCODE_BIN WS_MIN_OPENCODE 2>/dev/null | sed 's/^declare -[a-z-]*/declare -gx/' || true)
 # The model-name list is an array: a scalar assignment to it would replace only its first entry, so the environment's
 # value is captured whole and replaces the array after both config files (a measurement sets its own arms this way).
 env_model_names=$(declare -p WS_OPENCODE_MODEL_NAMES 2>/dev/null || true)
@@ -42,18 +42,35 @@ if [ -n "$env_model_names" ]; then
   eval "${env_model_names/declare -/declare -g}"
 fi
 unset env_model_names
+# A selector placed in config.sh or config.local.sh is only a shell variable. A wake or chain-watch unit forwards it by
+# name, and systemd fills that from the environment of the process that schedules the unit, so it has to be exported
+# here. Empty stays empty, which opencode_bin reads as `opencode` on PATH.
+[ -z "${WS_OPENCODE_BIN:-}" ] || export WS_OPENCODE_BIN
 # The lessons directory; the selftest points it at a scratch copy.
 WS_LESSONS_DIR="${WS_LESSONS_DIR:-$WS/lessons}"
+# The tab records' root; the selftest points it at a scratch directory so its launch cases read only their own records,
+# never the workspace's live ones. Ports and per-session configs stay under $WS/runs.
+WS_TAB_RUNS_ROOT="${WS_TAB_RUNS_ROOT:-$WS/runs}"
 die() { echo "ws: $*" >&2; exit 1; }
 note() { echo "ws: $*" >&2; }
+# The OpenCode binary a run uses: WS_OPENCODE_BIN when a workspace names one, else `opencode` from PATH. An explicit
+# value that does not resolve fails here with that value, so a bench arm pointed at another install cannot silently
+# run the installed client. The default stays unvalidated: doctor reports a missing installed client in its own check.
+opencode_bin() {
+  local bin="${WS_OPENCODE_BIN:-opencode}"
+  if [ -n "${WS_OPENCODE_BIN:-}" ] && ! command -v "$bin" >/dev/null 2>&1; then
+    die "WS_OPENCODE_BIN=$WS_OPENCODE_BIN is not an executable file or on PATH"
+  fi
+  printf '%s\n' "$bin"
+}
 # The installed OpenCode major line: WS_OPENCODE_LINE when a config or a test sets it, else read from
-# `opencode --version`. A missing or quiet binary prints nothing, so callers stay line-neutral.
+# `WS_OPENCODE_BIN --version`. A missing or quiet binary prints nothing, so callers stay line-neutral.
 opencode_line() {
   if [ -n "${WS_OPENCODE_LINE:-}" ]; then printf '%s\n' "$WS_OPENCODE_LINE"; return 0; fi
   if [ -n "${_ws_opencode_line:-}" ]; then printf '%s\n' "$_ws_opencode_line"; return 0; fi
-  command -v opencode >/dev/null 2>&1 || return 0
-  local version major
-  version=$(timeout 15 opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) || return 0
+  local bin="${WS_OPENCODE_BIN:-opencode}" version major
+  command -v "$bin" >/dev/null 2>&1 || return 0
+  version=$(timeout 15 "$bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1) || return 0
   major=${version%%.*}
   case "$major" in
     1|2) _ws_opencode_line=$major; printf '%s\n' "$major" ;;
@@ -101,6 +118,126 @@ oc_service_password() {
     return 1
   fi
   printf '%s\n' "$password"
+}
+# The port a 2.x session's shared service is known to answer on: the port in .url in its state file when that file is
+# readable and holds an http:// url, else the port recorded in runs/<slug>/oc.port, else 4096. A file it cannot read is
+# not an error: a wake and `ws oc` both fall back to the record, exactly as wake_url always has.
+oc_service_port() {
+  local state file port=""
+  state="${XDG_STATE_HOME:-$HOME/.local/state}"; file="$state/opencode/service.json"
+  if [ -r "$file" ]; then
+    port=$(jq -er '.url | select(type == "string") | select(startswith("http://"))
+                   | capture("^http://[^/]+:(?<port>[0-9]+)(/|$)").port' "$file" 2>/dev/null) || port=""
+    if [ -n "$port" ]; then printf '%s\n' "$port"; return; fi
+  fi
+  [ -f "$RUNS/oc.port" ] && port=$(head -n 1 "$RUNS/oc.port") || port=""
+  if [ -n "$port" ]; then
+    [[ $port =~ ^[0-9]+$ ]] || die "runs/$SLUG/oc.port holds no port: $port"
+    printf '%s\n' "$port"
+  else
+    printf '4096\n'
+  fi
+}
+# A fresh password for a session's own 2.x server. The value goes to the server's environment and to its 0600
+# password file only; it is never put on a command line: the health check feeds it to curl on stdin.
+oc_new_password() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 24
+  else
+    od -An -tx1 -N24 /dev/urandom | tr -d ' \n'
+  fi
+}
+# Starts the session's own 2.x server on <port> with <config>, runs it in <cwd>, and writes the four project records
+# under <run>: server.log, server.pid, oc.port and oc.password (mode 600). It also writes this tab's own copies,
+# tabs/<pid>.port and tabs/<pid>.password (mode 600), where <pid> is the launcher shell the client keeps. Prints the
+# server pid on success and returns 1 when the process exits or GET /api/config does not answer 200 with the password
+# within WS_OC_SERVER_WAIT seconds (default 30). The caller then takes the shared-service path. Deliberate: the wait is
+# a bounded poll with a name the suite can shorten, because an unbounded wait would hang the tab a failed start was
+# meant to leave usable.
+oc_start_session_server() { # <run> <port> <config> <cwd> [bin]
+  local run="$1" port="$2" cfg="$3" cwd="$4" password pid deadline tab=$$ bin="${5:-}"
+  password=$(oc_new_password) || return 1
+  [ -n "$password" ] || return 1
+  # The launcher resolves the selector once and passes it here, so the server and the TUI it will attach cannot run
+  # different installs when WS_OPENCODE_BIN changes between the two calls. A caller with no value gets the default.
+  [ -n "$bin" ] || bin=$(opencode_bin) || return 1
+  mkdir -p "$run/tabs" || return 1
+  (
+    cd "$cwd" || exit 1
+    OPENCODE_CONFIG="$cfg" OPENCODE_CONFIG_CONTENT="$(cat "$cfg")" OPENCODE_PASSWORD="$password" \
+      exec "$bin" serve --port "$port" --hostname 127.0.0.1
+  ) > "$run/server.log" 2>&1 &
+  pid=$!
+  deadline=$(( SECONDS + ${WS_OC_SERVER_WAIT:-30} ))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then break; fi
+    if printf 'user = "opencode:%s"\n' "$password" \
+         | curl -fsS --max-time 1 -K - "http://127.0.0.1:$port/api/config" >/dev/null 2>&1; then
+      printf '%s\n' "$pid" > "$run/server.pid"
+      printf '%s\n' "$port" > "$run/oc.port"
+      printf '%s\n' "$port" > "$run/tabs/$tab.port"
+      ( umask 077; printf '%s\n' "$password" > "$run/oc.password" ) || { kill "$pid" 2>/dev/null; return 1; }
+      ( umask 077; printf '%s\n' "$password" > "$run/tabs/$tab.password" ) || { kill "$pid" 2>/dev/null; return 1; }
+      chmod 600 "$run/oc.password" "$run/tabs/$tab.password" || { kill "$pid" 2>/dev/null; return 1; }
+      printf '%s\n' "$pid"
+      return 0
+    fi
+    sleep 0.2
+  done
+  kill "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  rm -f "$run/server.pid" "$run/oc.password" "$run/oc.port" "$run/tabs/$tab.port" "$run/tabs/$tab.password"
+  return 1
+}
+# Stops one server pid: a missing or already-dead process is fine, so this is safe from an EXIT trap.
+oc_stop_server_pid() { # <pid>
+  local pid="$1" _n
+  [ -n "$pid" ] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  for _n in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+}
+# Stops the server a session launched and removes its records: server.pid, oc.password, oc.port, and this tab's
+# tabs/<pid>.port, .password and .session. With <pid>, it stops exactly the server that launch started, not whatever
+# server.pid names now, and removes the project records only while server.pid still holds <pid>: a tab started with
+# --force owns them then, so this launch leaves them for that tab. The tab's own records go either way.
+# A missing record or an already-dead process is fine, so this is safe from an EXIT trap and the next launch's prune.
+oc_stop_session_server() { # <run> [pid]
+  local run="$1" expected="${2:-}" recorded="" tab=$$
+  [ -f "$run/server.pid" ] && recorded=$(head -n 1 "$run/server.pid" 2>/dev/null) || true
+  rm -f "$run/tabs/$tab.port" "$run/tabs/$tab.password" "$run/tabs/$tab.session"
+  if [ -n "$expected" ]; then
+    oc_stop_server_pid "$expected"
+    [ "$recorded" = "$expected" ] || return 0
+  else
+    oc_stop_server_pid "$recorded"
+  fi
+  rm -f "$run/server.pid" "$run/oc.password" "$run/oc.port"
+}
+# A launch that starts before the previous tab's EXIT trap has run (a crash or SIGKILL) finds that tab's server
+# record. pid_file_alive checks the start time too, so a reused pid is not killed; the records go either way. Per-tab
+# files whose tab is not live are the crashed tab's, so they go with the project records; a live tab's stay.
+oc_prune_session_server() { # <run>
+  local run="$1" pid="" tab live
+  if pid_file_alive "$run/server.pid"; then
+    pid=$(head -n 1 "$run/server.pid" 2>/dev/null) || pid=""
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$run/server.pid" "$run/oc.password" "$run/oc.port"
+  live=$(oc_live_tabs "$(basename "$run")")
+  for tab in "$run"/tabs/*.port "$run"/tabs/*.password "$run"/tabs/*.session; do
+    [ -f "$tab" ] || continue
+    pid="${tab##*/}"; pid="${pid%%.*}"
+    case $'\n'"$live"$'\n' in
+      *$'\n'"$pid"$'\t'*) continue ;;
+    esac
+    rm -f "$tab"
+  done
 }
 # Sampling settings reach OpenCode's build agent as plain decimals: temperature 0-2, top_p over 0 but at most 1.
 # The setting's own name is in each error, since a bad number came from that flag or arm key.
@@ -243,6 +380,9 @@ allowance_py() { # <report|check|past> [flags]
   local sub="$1"; shift
   python3 -I "$WS/scripts/allowance.py" "$sub" --db "$WS_ALLOWANCE_DB" --hold "$WS_ALLOWANCE_HOLD" --limits "$WS_ALLOWANCE_LIMITS" --prices "$WS_ALLOWANCE_PRICES" --starts "$WS_ALLOWANCE_STARTS" "$@"
 }
+spend_py() { # [flags]
+  python3 -I "$WS/scripts/spend.py" --db "$WS_ALLOWANCE_DB" --prices "$WS_ALLOWANCE_PRICES" "$@"
+}
 # Whether held work may spend <model>. 0: it may (a model outside Go, the meter off, or under the hold; a model the
 # meter cannot measure is noted and goes on, since a provider limit still stops it). 1: the shared pool is past the
 # hold, whichever model the job uses. 2: the meter failed, which is not read as no spend. ALLOWANCE_REASON says why.
@@ -312,14 +452,24 @@ maintenance_due_line() {
     printf 'maintenance due: last run %s; run `ws maintenance`\n' "$last"
   fi
 }
-# The sum of today's cost in every runs/*/claude-jobs.tsv, in the workspace's zone. A row is
-# date<TAB>slug<TAB>name<TAB>kind<TAB>cost<TAB>status. A row whose cost is not a number is skipped and counted
-# on stderr, so a broken ledger never reads as cheap.
+# The sum of today's cost in the ledgers under runs/, in the workspace's zone. A row is
+# date<TAB>slug<TAB>name<TAB>kind<TAB>cost<TAB>status. Only a test suite's scratch workspace is litter: its directory
+# is named runs/tmp-* (the prefix the suite uses for a throwaway ledger), so that prefix is left out. Every other
+# directory is real spend and counts, including runs/workspace (a `ws claude` job with no selected project) and a
+# project whose projects/<slug>.conf has gone or been renamed; a registration check would drop both and let a run
+# past the cap. A row whose cost is not a number is skipped and counted on stderr, so a broken ledger never reads as
+# cheap.
 claude_spend_today() {
-  local today files
+  local today dir file files=()
   today=$(today_local)
-  files=("$WS"/runs/*/claude-jobs.tsv)
-  if [ ! -e "${files[0]}" ]; then printf '0.0000\n'; return 0; fi
+  for dir in "$WS"/runs/*/; do
+    case "$(basename "$dir")" in
+      tmp-*) continue ;;
+    esac
+    file="$dir/claude-jobs.tsv"
+    if [ -e "$file" ]; then files+=("$file"); fi
+  done
+  if [ ${#files[@]} -eq 0 ]; then printf '0.0000\n'; return 0; fi
   LC_ALL=C awk -F '\t' -v today="$today" '
     $1 == today {
       if ($5 ~ /^-?[0-9]+([.][0-9]+)?$/) sum += $5
@@ -331,6 +481,20 @@ claude_spend_today() {
     }
   ' "${files[@]}"
 }
+# A run log's measured cost as "<value>|<estimate>|<reason>"; value is empty when neither a stored cost nor the
+# token classes can price it. The same helper check-result and bench use, so a review's cost is marked the same way.
+measure_run_cost() { # <jsonl>
+  local out
+  out=$(python3 -I "$WS/scripts/run_cost.py" --jsonl "$1" --db "${WS_ALLOWANCE_DB:-}" \
+    --prices "${WS_ALLOWANCE_PRICES:-}" 2>/dev/null || true)
+  printf '%s' "$out" | jq -r 'if .value == null then "" else (.value | tostring) end + "|" + (.estimate | tostring) + "|" + (.reason // "")' 2>/dev/null
+}
+# A cost as the result line and review print it: the stored value plain, an estimate with ~, and ? with its reason.
+cost_display() { # <value> <estimate> <reason>
+  if [ -z "$1" ]; then printf '? (unmeasured: %s)' "${3:-no cost on this log}"
+  elif [ "$2" = true ]; then printf '~$%s' "$1"
+  else printf '$%s' "$1"; fi
+}
 # WS_CLAUDE_DAY_CAP is a dollar amount; awk reads a non-numeric value as 0, which would refuse every run and make
 # --spent print a negative room left. Empty means no cap.
 claude_day_cap_setting() { # <value>
@@ -338,6 +502,19 @@ claude_day_cap_setting() { # <value>
     '') return 0 ;;
     *[!0-9.]*|.*|*.|*.*.*) die "WS_CLAUDE_DAY_CAP='$1' is not a number; set it to a dollar amount or leave it empty for no cap" ;;
   esac
+}
+# Refuse a Claude job whose budget would pass WS_CLAUDE_DAY_CAP against today's Claude ledger. Empty means no cap.
+# Deliberate: the cap is checked here and the ledger row is written when the job ends, with no lock held across the
+# run. Two jobs starting together can both pass this check; locking the whole client call would serialize every
+# Claude job, and the next job sees both rows.
+claude_cap_check() { # <budget>
+  local spent_today
+  claude_day_cap_setting "${WS_CLAUDE_DAY_CAP:-}"
+  [ -n "${WS_CLAUDE_DAY_CAP:-}" ] || return 0
+  spent_today=$(claude_spend_today)
+  if LC_ALL=C awk -v s="$spent_today" -v b="$1" -v c="$WS_CLAUDE_DAY_CAP" 'BEGIN { exit !(s + b > c) }'; then
+    die "Claude spend today \$$spent_today plus budget \$$1 would pass the \$$WS_CLAUDE_DAY_CAP day cap; see ws claude --spent"
+  fi
 }
 # Append one finished Claude run to the ledger: date, slug, name, kind, cost, status. The cost is the result's
 # total_cost_usd rounded to four decimals; a result with no numeric cost records the run's budget with status
@@ -402,7 +579,8 @@ usage_limit_probe() { # <agent> <model>
       out=$(timeout "$secs" "${probe_cmd[@]}" 2>&1); rc=$? ;;
     opencode)
       [ -n "$model" ] || model="$WS_OPENCODE_MODEL"
-      out=$(timeout "$secs" opencode run --format json --model "$model" "Reply with the single word ready." < /dev/null 2>&1); rc=$? ;;
+      local bin="${WS_OPENCODE_BIN:-opencode}"
+      out=$(timeout "$secs" "$bin" run --format json --model "$model" "Reply with the single word ready." < /dev/null 2>&1); rc=$? ;;
     *)
       echo "failed: unknown agent '$agent'"; return 1 ;;
   esac
@@ -451,6 +629,12 @@ dispatch_agent_model() { # <dispatch flags...>
 # True when the named review client (claude or opencode) is on PATH. The one place the installed-client probe lives,
 # so the auto reviewer, its reason and the doctor role assignment cannot drift apart.
 client_installed() { # <claude|opencode>
+  local bin
+  if [ "$1" = opencode ]; then
+    bin="${WS_OPENCODE_BIN:-opencode}"
+    command -v "$bin" >/dev/null 2>&1
+    return
+  fi
   command -v "$1" >/dev/null 2>&1
 }
 # An explicit --agent or WS_REVIEW_AGENT forces the reviewer. Otherwise it runs on the only installed client; with
@@ -858,13 +1042,151 @@ resolve_slug() {
   fi
   echo "$slug"
 }
+# Write the selected project atomically under a lock: two sessions selecting at once must never interleave a
+# partial value. The write goes to a per-process temp file and is renamed into place, so a reader sees
+# the old slug or the new one, never half of either. Deliberate: the lock lives beside state/current's directory,
+# where every session already writes, so a read-only checkout needs no new tracked path.
+write_current() { # <slug>
+  local slug="$1" tmp="$WS/state/current.tmp.$$"
+  mkdir -p "$WS/state" "$WS/runs" || die "cannot create the state and runs directories"
+  printf '%s\n' "$slug" > "$tmp" || die "cannot write $tmp"
+  { flock 9 && mv "$tmp" "$WS/state/current"; } 9>>"$WS/runs/.current.lock" || {
+    rm -f "$tmp"; die "cannot move $tmp into state/current"; }
+}
+# Record <slug> as the selected project, unless this session is pinned by WS_PROJECT to another one: a pinned
+# session must not move state/current under an unpinned session that follows it. A refusal prints the pin, the
+# requested slug and the override. Deliberate: the requested slug still runs (it is the caller's explicit choice);
+# only the shared selection is left alone. An unpinned session follows and moves state/current as before.
+select_current() { # <slug> [force]
+  local slug="$1" force="${2:-}" pinned="${WS_PROJECT:-}"
+  if [ -n "$pinned" ] && [ "$pinned" != "$slug" ] && [ "$force" != force ]; then
+    note "this session is pinned to $pinned, so state/current is left as it is rather than moving to $slug (run ws --force-current $slug to move it, or run ws $slug from a session that is not pinned)"
+    return 0
+  fi
+  write_current "$slug"
+}
+# One line per session the client store shows as live, other than the ids given: "other session: ses_… (slug,
+# "title") 4 min ago [directory]". The store is OpenCode's database; scripts/sessions.py opens it read-only and
+# prints nothing when it is missing or unreadable. A session's project comes from the runs/<slug>/session.id that
+# records its id, so a session on another project has a name here. session.id only names the last tab that recorded
+# itself for a project, so a live tab whose id it has since overwritten is named with an unknown project: nothing
+# else records which project that tab is on. Nothing changes an exit status.
+other_session_lines() { # [<this-session-id>...]
+  local db="${WS_SESSION_DB:-}" within="${WS_SESSION_ACTIVE_MIN:-30}" out id updated dir title slug f sid epoch
+  local -a args=()
+  case "$within" in ''|*[!0-9]*) within=30 ;; esac
+  [ -n "$db" ] && [ -f "$db" ] || return 0
+  args=(--db "$db" --within-min "$within")
+  for id in "$@"; do [ -n "$id" ] && args+=(--exclude "$id"); done
+  out=$(python3 -I "$WS/scripts/sessions.py" list "${args[@]}" 2>/dev/null) || return 0
+  while IFS=$'\t' read -r id updated dir title; do
+    [ -n "$id" ] || continue
+    slug=""
+    for f in "$WS"/runs/*/session.id; do
+      [ -f "$f" ] || continue
+      sid=$(head -n1 "$f" 2>/dev/null) || continue
+      if [ "$sid" = "$id" ]; then slug=$(basename "$(dirname "$f")"); break; fi
+    done
+    epoch=$(( updated / 1000 ))
+    printf 'other session: %s (%s, "%s") %s ago [%s]\n' "$id" "${slug:-?}" "$title" "$(age_str "$epoch")" "$dir"
+  done <<< "$out"
+}
+# Records this launcher as an open tab: "runs/<slug>/tab.<pid>" holds that pid's start time, as `ps -o lstart=`
+# prints it. ws oc and ws chat exec the client, so the client keeps this shell's pid ($$) and its start time; both
+# write the record before that exec. A later launch reads these records instead of scanning /proc, where on 2.x
+# the one shared service and every child of a client carry the same WS_PROJECT and would each look like a tab.
+# Deliberate: a record that cannot be written only warns, because this guards a launch and must not block one.
+record_tab() { # <slug>
+  local dir="$WS_TAB_RUNS_ROOT/$1" pid=$$ started
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    echo "ws: warning: no runs directory at $dir; this tab is not recorded" >&2
+    return 0
+  fi
+  started=$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+  if ! printf '%s\n' "${started:-unknown}" > "$dir/tab.$pid.new" 2>/dev/null \
+    || ! mv -f "$dir/tab.$pid.new" "$dir/tab.$pid" 2>/dev/null; then
+    echo "ws: warning: could not record this tab in $dir/tab.$pid" >&2
+  fi
+  return 0
+}
+# One line per live tab recorded for <slug>: "pid<TAB>started". A record counts only while /proc/<pid> exists, its
+# state is not a zombie, and its start time is the one written, so a pid another process has since taken is not this
+# tab. Every record that fails one of those is deleted, so a stale record never refuses a launch. A name that is not
+# tab.<digits> is left alone: it is not a record this launcher wrote.
+# The start-time compare uses the local time `ps` prints: after a change of time zone or locale the same process
+# prints a different string, so its record reads as taken and is dropped. That costs the guard, never a launch.
+# Deliberate: a /proc or `ps` failure prints nothing and deletes only on a definite answer, because this guards a
+# launch and must not block one.
+oc_live_tabs() { # <slug>
+  local slug="$1" file pid recorded state started
+  for file in "$WS_TAB_RUNS_ROOT/$slug"/tab.*; do
+    [ -f "$file" ] || continue
+    pid="${file##*/tab.}"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    recorded=$(head -n1 "$file" 2>/dev/null)
+    if [ -d "/proc/$pid" ]; then
+      state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' \n')
+      case "$state" in
+        '') [ -z "$recorded" ] || printf '%s\t%s\n' "$pid" "$recorded"; continue ;;
+        Z*|X*) ;;
+        *)
+          started=$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+          if [ -z "$recorded" ] || [ "$recorded" = unknown ] || [ -z "$started" ] || [ "$recorded" = "$started" ]; then
+            printf '%s\t%s\n' "$pid" "${recorded:-unknown}"
+            continue
+          fi ;;
+      esac
+    fi
+    rm -f "$file"
+  done
+}
+# True while <pid> is a live tab recorded for <slug>. It reads the same records as oc_live_tabs, so the pid and its
+# recorded start time must still match; a stale record is deleted by that read. This is how a wake tells its caller's
+# own tab from a pid the environment only remembers.
+oc_tab_live() { # <slug> <pid>
+  local slug="$1" pid="$2" tabs
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  tabs=$(oc_live_tabs "$slug")
+  case $'\n'"$tabs"$'\n' in
+    *$'\n'"$pid"$'\t'*) return 0 ;;
+  esac
+  return 1
+}
+# The caller's own tab pid when WS_TAB_PID names a live tab for <slug>; prints nothing and returns 1 otherwise. A shell
+# outside a tab, or one whose tab has closed, keeps the per-project records as its fallback.
+oc_caller_tab_pid() { # <slug>
+  local pid="${WS_TAB_PID:-}"
+  oc_tab_live "$1" "$pid" || return 1
+  printf '%s\n' "$pid"
+}
+# One line per live tab recorded for every registered project other than <slug>, plus the chat tab, as
+# "project<TAB>pid<TAB>started". The 2.x launchers refuse a second 2.x session while any of these is live, because
+# every launch moves the one shared service onto its own project's config. Each project's records are read with
+# oc_live_tabs, so a stale record is deleted the same way and never refuses a launch. The chat tab takes the same
+# service (`ws chat` restarts it with agents/chat.md and WS_CHAT_DIR), so ws oc lists it like a project; ws chat
+# calls this with <slug>=chat, so it lists project tabs and skips its own.
+oc_other_project_tabs() { # <slug>
+  local self="$1" dir project tabs pid started
+  for dir in "$WS_TAB_RUNS_ROOT"/*/; do
+    [ -d "$dir" ] || continue
+    project=$(basename "$dir")
+    [ "$project" = "$self" ] && continue
+    if [ "$project" != chat ] && [ ! -f "$WS/projects/$project.conf" ]; then continue; fi
+    tabs=$(oc_live_tabs "$project")
+    [ -n "$tabs" ] || continue
+    while IFS=$'\t' read -r pid started; do
+      [ -n "$pid" ] || continue
+      printf '%s\t%s\t%s\n' "$project" "$pid" "$started"
+    done <<< "$tabs"
+  done
+}
 # Loads projects/<slug>.conf into PROJECT_PATH, PROJECT_BRANCH, TEST_CMD, EXTRA_TOOLS (array), PREVIEW_CMD,
 # POST_MERGE_CMD, and sets SLUG, RUNS (this project's log dir) and WT_ROOT (where its worktrees go, from
 # worktree_root, the single definition that worktree_of also builds on).
 # shellcheck disable=SC2034  # the conf's variables are read by the scripts that call load_project
 load_project() {
   SLUG="$(resolve_slug "${1:-}")"
-  PROJECT_PATH="" PROJECT_BRANCH="master" TEST_CMD="" TEETH_CMD="" PREVIEW_CMD="" POST_MERGE_CMD=""; EXTRA_TOOLS=(); CREDIT_PATHS=(); ATTRIBUTION_EXEMPT=(); RELEASE_PATHS=(); RELEASE_MAJOR_BRANCHES=""; SITE_SYNC=(); SITE_PROJECT="" SITE_URL="" SITE_ROOT=""; WORKTREE_ENV_FILE=""; WORKTREE_ENV=(); BENCH_TEST_CMD=""; COLD_START_CMD=""; TEST_GLOBS=(); unset MERGE_NPM_FLAGS
+  PROJECT_PATH="" PROJECT_BRANCH="master" TEST_CMD="" TEETH_CMD="" PREVIEW_CMD="" POST_MERGE_CMD=""; EXTRA_TOOLS=(); CREDIT_PATHS=(); ATTRIBUTION_EXEMPT=(); RELEASE_PATHS=(); RELEASE_MAJOR_BRANCHES=""; SITE_SYNC=(); SITE_PROJECT="" SITE_URL="" SITE_ROOT=""; WORKTREE_ENV_FILE=""; WORKTREE_ENV=(); BENCH_TEST_CMD=""; COLD_START_CMD=""; TEST_GLOBS=(); WS_TEETH_SETUP_GLOBS=(); unset MERGE_NPM_FLAGS
   # Security scan scope (ws security-scan): semgrep targets, osv-scanner lockfiles, the requirements-format lock
   # pip-audit reads, the frontend directory npm audit runs in, and extra excluded paths. Empty or unset means the tool
   # has nothing to scan.
@@ -875,32 +1197,52 @@ load_project() {
   RUNS="$WS/runs/$SLUG"; mkdir -p "$RUNS" "$WS/plans/$SLUG"
   WT_ROOT="$(worktree_root "$PROJECT_PATH")"
 }
-# "current" means the session the cold-start plugin recorded for this project (load_project first); any other value
-# is returned as given.
+# "current" means the session this shell was run from (load_project first); any other value is returned as given.
+# OpenCode 2.x exports its own session id as OPENCODE_SESSION_ID into every command it runs (measured on 2.2.7), so
+# the calling shell knows the tab it was typed in. A shell the client did not start (cron, a systemd unit, a plain
+# terminal), or a line that exports no id, falls back to runs/<slug>/session.id, which the cold-start plugin writes
+# and the last tab to record itself overwrote.
 wake_session() {
   local session="$1" file="$RUNS/session.id"
   if [ "$session" = current ]; then
+    if [[ ${OPENCODE_SESSION_ID:-} =~ ^ses_[A-Za-z0-9]+$ ]]; then printf '%s\n' "$OPENCODE_SESSION_ID"; return; fi
     [ -s "$file" ] || die "no recorded session id for $SLUG; start the session with ws oc $SLUG"
     session=$(head -n 1 "$file")
   fi
   printf '%s\n' "$session"
 }
-# The server a wake goes to when no --url is given: WS_WAKE_URL when set; on 2.x the shared background service's own
-# URL; else the port ws oc recorded, else 4096. The service's state file wins on 2.x because every project's `ws oc`
-# moves that one service and records only the port it asked for, so a sibling project's launch leaves this one's
-# oc.port behind while the service answers on the new port. A job armed with this default resolves it again at each
-# fire (scripts/wake.sh), since the service can move in between. A 1.x session starts its own server on the recorded
-# port and must not be redirected by a service.json left behind by a 2.x install.
+# The server a wake goes to when no --url is given: WS_WAKE_URL when set; the caller's own live tab
+# (tabs/$WS_TAB_PID.port) when WS_TAB_PID names one; on 2.x a session that started its own server
+# (runs/<slug>/oc.password exists) uses that server's recorded port; otherwise the port in the shared
+# background service's own state file; else the port ws oc recorded, else 4096. The state file wins in shared mode
+# because the one shared service can answer on a different port than this project recorded — a restart can end
+# elsewhere, and a sibling project's `ws oc` moves the service afterwards — so oc.port can go stale while the
+# service answers on the new port. A launch records the port the service reports, but a later move still leaves the
+# record behind. A job armed with this default resolves it again at each fire (scripts/wake.sh), since the service
+# can move in between. A 1.x session starts its own server on the recorded port and must not be redirected by a
+# service.json left behind by a 2.x install.
+# Deliberate: oc.password without oc.port, or a tab's port without its password, is a broken session record and fails
+# loud; falling back to the shared service would send the wake to another project's session with the wrong password.
 wake_url() {
-  local port="" state="" file="" url=""
+  local port="" tab=""
   if [ -n "${WS_WAKE_URL:-}" ]; then printf '%s\n' "$WS_WAKE_URL"; return; fi
+  tab=$(oc_caller_tab_pid "$SLUG" 2>/dev/null) || tab=""
+  if [ -n "$tab" ] && [ -f "$RUNS/tabs/$tab.port" ]; then
+    [ -f "$RUNS/tabs/$tab.password" ] || die "runs/$SLUG/tabs/$tab.port exists but runs/$SLUG/tabs/$tab.password is missing"
+    port=$(head -n 1 "$RUNS/tabs/$tab.port")
+    [[ $port =~ ^[0-9]+$ ]] || die "runs/$SLUG/tabs/$tab.port holds no port: $port"
+    printf 'http://127.0.0.1:%s\n' "$port"; return
+  fi
   if [ "$(opencode_line)" = 2 ]; then
-    state="${XDG_STATE_HOME:-$HOME/.local/state}"; file="$state/opencode/service.json"
-    if [ -r "$file" ]; then
-      # A missing jq, an unreadable file or a null/non-http .url all fall through to the recorded port silently.
-      url=$(jq -er '.url | select(type == "string") | select(startswith("http://"))' "$file" 2>/dev/null) || url=""
+    if [ -f "$RUNS/oc.password" ]; then
+      [ -f "$RUNS/oc.port" ] || die "runs/$SLUG/oc.password exists but runs/$SLUG/oc.port is missing"
+      port=$(head -n 1 "$RUNS/oc.port")
+      [[ $port =~ ^[0-9]+$ ]] || die "runs/$SLUG/oc.port holds no port: $port"
+      printf 'http://127.0.0.1:%s\n' "$port"; return
     fi
-    if [ -n "$url" ]; then printf '%s\n' "$url"; return; fi
+    # A missing jq, an unreadable file or a null/non-http .url all fall through to the recorded port silently.
+    port=$(oc_service_port) || return 1
+    printf 'http://127.0.0.1:%s\n' "$port"; return
   fi
   [ -f "$RUNS/oc.port" ] && port=$(head -n 1 "$RUNS/oc.port")
   if [ -n "$port" ]; then

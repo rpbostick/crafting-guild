@@ -7,6 +7,9 @@
 #        claude.sh [--project slug] [--spent]        (today's total; starts no job)
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
+# A one-shot project job must not inherit a chat session's folder, workspace or project-discovery disable: they would
+# make a cold start or plugin take the chat branch.
+unset WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
 slug="" model="" budget="${WS_CLAUDE_BUDGET:-${WS_REVIEW_BUDGET:-8}}" schema="" raw=false spent=false budget_set=false
 dirs=(); tools=(Read Grep Glob); extra_dirs=()
 while [ $# -gt 0 ]; do
@@ -39,16 +42,8 @@ if $spent; then
 fi
 pf="${1:?usage: claude.sh [flags] <prompt-file|->}"
 [ $# -gt 1 ] && die "flags go before the prompt; ignored would be: ${*:2}"
-# The day's cap covers ws claude jobs and Claude builders together; refuse before any client call.
-# Deliberate: the cap is checked here and the ledger row is written when the job ends, with no lock held across
-# the run. Two jobs starting together can both pass this check; locking the whole client call would serialize
-# every Claude job, and the next job sees both rows.
-if [ -n "${WS_CLAUDE_DAY_CAP:-}" ]; then
-  spent_today=$(claude_spend_today)
-  if LC_ALL=C awk -v s="$spent_today" -v b="$budget" -v c="$WS_CLAUDE_DAY_CAP" 'BEGIN { exit !(s + b > c) }'; then
-    die "Claude spend today \$$spent_today plus budget \$$budget would pass the \$$WS_CLAUDE_DAY_CAP day cap; see ws claude --spent"
-  fi
-fi
+# The day's cap also covers Claude reviews; refuse before any client call.
+claude_cap_check "$budget"
 command -v claude >/dev/null || die "claude not found: install Claude Code (https://code.claude.com)"
 command -v jq >/dev/null || die "jq not found: install jq"
 if ! timeout 15 claude auth status 2>/dev/null | jq -e '.loggedIn == true' >/dev/null 2>&1; then

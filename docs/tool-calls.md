@@ -39,7 +39,7 @@ A grant in the "grant file" form is the pattern without the `Bash(...)` wrapper 
 
 | Role | What it gets | Where |
 |---|---|---|
-| builder | 69 entries: `Read`, `Grep`, `Glob`, `Edit(./**)` and 65 `Bash(...)` patterns, plus the project's test command, `EXTRA_TOOLS`, `--allow`, `bin/ws-run`, and the grants the task's `## Commands` derives | the `TOOLS` array in `scripts/dispatch.sh` and its `EXTRA_TOOLS`, `--allow` and `bin/ws-run` appends below it |
+| builder | 76 entries: `Read`, `Grep`, `Glob`, `Edit(./**)` and 72 `Bash(...)` patterns, plus the project's test command, `EXTRA_TOOLS`, `--allow`, `bin/ws-run`, and the grants the task's `## Commands` derives | the `TOOLS` array in `scripts/dispatch.sh` and its `EXTRA_TOOLS`, `--allow` and `bin/ws-run` appends below it |
 | builder, `--research` | the same grants plus `WebFetch`/`webfetch`, `WebSearch`/`websearch` and `Task`/`subagent`, and `Bash(.ws-evidence/tools/research-fetch.py *)`, `Bash(.ws-evidence/tools/research-claims.py *)` and `Bash(.ws-evidence/tools/research-quality.py *)`, the copies dispatch puts in the worktree's `.ws-evidence/tools/`; a task whose text names "web fetch" or "web search" gets `WebFetch`/`WebSearch` without the flag, but never `Task` or the three scripts; no shell web client is added, so `curl` and `wget` stay ungranted | the `--research` block and the text-trigger grep below the `## Commands` derivation in `scripts/dispatch.sh`, and the `Task` value in `build_config`, `scripts/opencode_run.py` |
 | builder, refused | 614 deny patterns: 44 written out in the list, and 570 built by the interpreter loop (three per code option and two per bundle that carries one, so 285 rules, each written direct and with a `*/` path) | the `DENY` array in `scripts/dispatch.sh` and the `interpreter_deny` loop below it |
 | reviewer | 17 tool rules on 1.x (`READONLY_FIXED`: four read tools allowed; edit, write, web, task, skill, question and the rest denied) and 16 on 2.x (`READONLY_FIXED2`: `subagent` in place of `task`, and no `write` rule), with ten shell patterns and three denials among them | `READONLY_FIXED`, `READONLY_BASH` and `READONLY_FIXED2` in `scripts/opencode_run.py`, built by `run_pass` in `scripts/review.sh` |
@@ -53,6 +53,40 @@ denials: its read tools are four and everything that writes, fetches or spawns i
 so a `--output` or a redirect stays refused even when an allow matches its prefix (`READONLY_BASH_DENY`, added after
 the allows in `build_readonly_config`).
 
+A wake-delivered orchestrator turn is a case where the `question` tool works. On 2.x `ws wake` posts the message to
+`POST <url>/api/session/<id>/prompt` (JSON `{"text": …}`, Basic auth `opencode:<password>`), so the server runs the turn
+with the tab's TUI attached and a `question` call renders in it. A 2.x fire uses the session API only while the tab that
+armed it is still open (WS_WAKE_SEND forces either send); a tab that has closed — by a dead record or by a clean exit that removed its records — sends
+through `opencode run`, whose turn cannot ask. A shell that is not a tab (a plain `opencode` TUI, cron) has no identity of its own, so the API send stays unless a tab record naming the session shows it dead. A tab on its own private server (the default) exports the identity and the cold-start plugin records `tabs/<pid>.session`, so a wake after it closes — by a dead record or by a clean exit that removed its records — takes the run send; `ws chat` does the same on both its paths, exporting the identity before the service restart. `ws oc` on the 2.x shared-service fallback keeps no identity in the service, so the tool shell that arms a wake, a child of the server and not the TUI, has none: no tab record is written and its wakes keep the API send after the tab closes; `ws sessions --record <pid>` names the tab, and a wake turn that asks cannot render until its tab is open.
+On 1.x, and on 2.x with `WS_WAKE_SEND=run`, `opencode run` is the send, and its turn cannot ask either. The open-tab API
+send is why an orchestrator turn started by `ws bg run --wake` or `ws wake` can put a decision to the operator.
+
+## The builder's tool catalogue, audited
+
+A builder pays for its whole tool catalogue on every request, so each tool in `FIXED` and `FIXED2`
+(`scripts/opencode_run.py`) was checked against two sources: the calls in OpenCode's database across every project
+(`reports/spend-2026-12-03.md` §3 has the per-tool counts for the tools it names; those counts cover every `ws:`
+session, not builders alone) and a `grep -rn` of the name over `plans/`, `docs/`, `agents/`, `scripts/` and `bin/`.
+A tool stays when either source names it, and a removal has to take a whole MCP server's schema with it; a single
+tool is too small a saving to risk a broken run. Deliberate: `shell`, `read`, `grep`, `edit`, `write` and `glob` are
+never candidates, since no run works without them.
+
+| tool | calls in the database | intent reference | kept or removed | why |
+|---|---:|---|---|---|
+| `shell`/`bash` | 32,662 `bash` + 15,635 `shell` | every `Bash(...)` grant; `docs/tool-calls.md` | kept | the only way a run executes anything |
+| `read` | 29,355 | `agents/builder.md`; `docs/tool-calls.md` | kept | |
+| `edit`/`write` | 14,659 `edit` | `agents/builder.md`; the `edit` value in `build_config` | kept | commits need it |
+| `grep` | 13,702 | `agents/builder.md`; `docs/tool-calls.md` | kept | |
+| `glob` | 3,050 | `agents/builder.md`; `docs/tool-calls.md` | kept | |
+| `webfetch` | 574 | `--research` and the web-tool grep in `scripts/dispatch.sh` | kept (denied unless granted) | a research run needs it |
+| `websearch` | not counted in the report | the same `--research` block | kept (denied unless granted) | the pair is granted together |
+| `list`, `lsp`, `todoread`, `todowrite` | not counted in the report | the client's own tools; no project code names them | kept | a single allowed tool carries no meaningful schema cost, and removing one can break a client version |
+| `task`/`subagent`, `skill`, `question`, `external_directory`, `codesearch` | not counted in the report | `agents/builder.md`'s refusal path; `docs/tool-calls.md` | kept, denied (`FIXED`/`FIXED2`) | a denied tool is not offered to the model, and the deny is what keeps a headless run from waiting on a prompt |
+
+No MCP server is configured for a builder or a review: `build_config` writes no `mcp` key, and the selftest asserts
+both configs have none (`scripts/selftest.sh`, in the browser-MCP case). Only the orchestrator carries one
+(`playwright`, in the config `ws opencode-perms` writes). So there was nothing of that size to remove.
+
 ## How a model chooses
 
 Nothing in the harness picks a tool; the model does. The harness sets what is possible and what must be shown,
@@ -64,7 +98,9 @@ and the four inputs below are the whole of that:
 - **The role sheet.** It is the first section of the prompt, before the checklist and the task (the `prompt`
   assignment in `scripts/dispatch.sh`); for a builder it states one command per Bash call, that scratch files stay
   out of the source tree, and what a refusal means (`agents/builder.md`, the one-command-per-Bash-call, scratch-file
-  and refusal bullets).
+  and refusal bullets). After the lessons, the prompt carries the registered project's own `AGENTS.md` and
+  `CLAUDE.md`, each under a heading that names its file (`project_brief` in `scripts/dispatch.sh`), because the
+  builder launcher drops the project-level discovery; this workspace's own copies are skipped.
 - **The task.** Its `## Commands` section is what the grants are derived from (the derivation loop and `derive` in
   `scripts/dispatch.sh`) and its done-when is what the result is checked against (the done-when block in
   `scripts/check-result.sh`).
@@ -83,8 +119,9 @@ shape that would run instead: `bash scripts/t.sh` is granted as written rather t
 `bare_entry`, `shell_pattern`, `interp_pattern` and the `./`-stripping block in `scripts/dispatch.sh`, whose reason
 is `outside_refusal`). The refusals are printed at dispatch (the `not granted:` note in `scripts/dispatch.sh`) and
 pasted into the prompt under "Commands refused" (`refused_note`).
-A compound entry gets its own warning, because a pipe or `&&` is denied as one call even when both halves are
-granted (the compound-entry warning in `scripts/dispatch.sh`). An entry the task forbids but an existing grant still
+A chain entry gets one warning that names it and the fix, because the grant derived from the entry covers that one
+call rather than each command in it, so a later part has no grant of its own (the chain-entry warning and
+`has_chain_operator` in `scripts/dispatch.sh`). An operator inside quotes is an argument, not a chain. An entry the task forbids but an existing grant still
 runs is named as covered instead of refused, so the prompt does not claim a narrowing that did not happen
 (`covered_by_grant` and the `covered` loop in `scripts/dispatch.sh`).
 

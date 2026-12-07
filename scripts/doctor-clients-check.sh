@@ -95,10 +95,26 @@ chmod +x "$T/yesbin/claude"
 both_clients_path="$T/yesbin:$T/nocbin:$PATH"
 # Claude only: the signed-in claude stub, with every host opencode link dropped.
 claude_only_path="$T/yesbin:$T/no-opencode-bin"
+# WS_OPENCODE_BIN clients, each in its own directory: the check reads the resolved absolute path doctor prints.
+stub_versioned_client() { # <dir> <version>
+  mkdir -p "$1"
+  cat > "$1/opencode" <<DV
+#!/bin/bash
+case " \$* " in
+  *" --version "*) echo "$2"; exit 0 ;;
+  *" auth list "*) echo 'OpenCode Go  API key                     stored'; exit 0 ;;
+esac
+exit 1
+DV
+  chmod +x "$1/opencode"
+}
+stub_versioned_client "$T/ocbin227" 2.2.7
+stub_versioned_client "$T/ocbin242" 2.4.2
+stub_versioned_client "$T/ocbin1190" 1.19.0
 
-case_doctor() { # <name> <want-exit> <grep-pattern> <path> <WS_AGENT> <WS_REVIEW_AGENT> [<not-pattern>]
-  local name="$1" want="$2" pat="$3" run_path="$4" ag="$5" rv="$6" npat="${7:-}" out x
-  out=$(PATH="$run_path" WS_AGENT="$ag" WS_REVIEW_AGENT="$rv" WS_REVIEW_SHADOW='' \
+case_doctor() { # <name> <want-exit> <grep-pattern> <path> <WS_AGENT> <WS_REVIEW_AGENT> [<not-pattern>] [<WS_OPENCODE_BIN>]
+  local name="$1" want="$2" pat="$3" run_path="$4" ag="$5" rv="$6" npat="${7:-}" ocbin="${8:-}" out x
+  out=$(PATH="$run_path" WS_AGENT="$ag" WS_REVIEW_AGENT="$rv" WS_REVIEW_SHADOW='' WS_OPENCODE_BIN="$ocbin" \
     "$cw/scripts/doctor.sh" --project demo 2>&1) && x=0 || x=1
   if [ "$x" != "$want" ]; then bad "$name" "exit $x, wanted $want
 $out"; return; fi
@@ -136,4 +152,15 @@ case_doctor auto-review-both-clients 0 \
 case_doctor auto-review-no-client 1 \
   'FAIL  claude not found (needed by WS_AGENT and WS_REVIEW_AGENT (auto: no review client is installed; reviews fall back to claude))' \
   "$neither_path" claude ''
+# WS_OPENCODE_BIN names the client even when no `opencode` is on PATH, and doctor prints that resolved path with its
+# version, so two installs can be checked side by side.
+case_doctor ws-opencode-bin-227 0 \
+  "ok    opencode 2.2.7 ($T/ocbin227/opencode)" \
+  "$no_opencode_path" opencode opencode '' "$T/ocbin227/opencode"
+case_doctor ws-opencode-bin-242 0 \
+  "ok    opencode 2.4.2 ($T/ocbin242/opencode)" \
+  "$no_opencode_path" opencode opencode '' "$T/ocbin242/opencode"
+case_doctor ws-opencode-bin-old 1 \
+  'FAIL  opencode 1.19.0 is older than 1.19.1, needed by WS_AGENT' \
+  "$no_opencode_path" opencode opencode '' "$T/ocbin1190/opencode"
 exit "$fail"

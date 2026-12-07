@@ -5,6 +5,9 @@ Usage: review_match.py count <claude-json> <review-file>
        review_match.py report <runs-dir> <workspace>
        review_match.py union <pass-review> <cost> [<pass-review> <cost>...]
 
+Each <cost> is a pass cost file's content: the value on the first line and, when the pass was priced from token
+classes, `true` on the second. A file with one line names a reported cost and keeps no tilde.
+
 Named means the same file and either a line within EXACT (the rule review-shadow.tsv was written under) or a line
 within WINDOW and the same fault by word match. The first arm keeps the older count as a floor. Word matching adds no
 model call, so a finding reworded past the threshold stays unnamed: the count is a lower bound.
@@ -80,11 +83,29 @@ def dedupe(findings, by_fault=False):
     return kept
 
 
+def cost_value(text):
+    """A pass cost as a number, or None when that pass was unmeasured (its cost file holds ?)."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def cost_fields(text):
+    """(value, estimated) from a pass cost file: the first line the cost, an optional second line `true` when the
+    pass was priced from token classes. A file without the second line names a reported cost."""
+    lines = (text or "").splitlines()
+    value = cost_value(lines[0] if lines else "")
+    return value, value is not None and len(lines) > 1 and lines[1].strip() == "true"
+
+
 def union(reviews, costs):
     """One review from several passes at the same SHA: the blocking findings and the suggestions of every pass, each
     deduped, the strictest verdict, a summary naming each pass's verdict, and the summed cost. A suggestion that
     repeats a blocking finding's fault within EXACT lines is dropped: the fix task carries the blocking entry. A
-    verdict outside the schema fails loud rather than ranking as the mildest."""
+    verdict outside the schema fails loud rather than ranking as the mildest. A pass with no measured cost makes the
+    total unmeasured rather than 0 (cost_unmeasured counts them). cost_estimated marks a total any of whose measured
+    passes was priced from token classes, so the caller can keep the estimate's tilde."""
     for review in reviews:
         if review.get("verdict") not in STRICTNESS:
             raise ValueError("verdict %r is not one of %s" % (review.get("verdict"), ", ".join(STRICTNESS)))
@@ -94,13 +115,18 @@ def union(reviews, costs):
     summary += " ".join("Pass %d: %s" % (number, review.get("summary", "")) for number, review in enumerate(reviews, 1))
     blocking = dedupe([item for review in reviews for item in review.get("blocking") or []], by_fault=True)
     suggestions = dedupe([item for review in reviews for item in review.get("suggestions") or []])
+    measured = [cost_fields(cost) for cost in costs]
+    known = [value for value, _ in measured if value is not None]
+    estimated = any(flag for value, flag in measured if value is not None)
     return {
         "verdict": verdict,
         "summary": summary,
         "blocking": blocking,
         "suggestions": [item for item in suggestions if not duplicates(item, blocking, by_fault=True)],
         "passes": len(reviews),
-        "total_cost_usd": round(sum(costs), 6),
+        "total_cost_usd": round(sum(known), 6) if len(known) == len(measured) else None,
+        "cost_estimated": estimated,
+        "cost_unmeasured": len(measured) - len(known),
     }
 
 
@@ -274,7 +300,7 @@ def main():
                 sys.exit("review_match.py: cannot read " + path)
             reviews.append(record)
         try:
-            merged = union(reviews, [float(cost) for _, cost in pairs])
+            merged = union(reviews, [cost for _, cost in pairs])
         except ValueError as error:
             sys.exit("review_match.py: " + str(error))
         print(json.dumps(merged))

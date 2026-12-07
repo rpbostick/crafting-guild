@@ -4,7 +4,7 @@ set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 repo=$(mktemp -d); slug="cw-$(basename "$repo" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/-*$//')"
 runs="$WS/runs/$slug"; conf="$WS/projects/$slug.conf"; bin="$repo/.bin"; log="$repo/.log"
-trap '[ -n "${livepid:-}" ] && kill "$livepid" 2>/dev/null; rm -rf "$repo" "$runs" "$WS/plans/$slug"; rm -f "$conf"' EXIT
+trap '[ -n "${livepid:-}" ] && kill "$livepid" 2>/dev/null; [ -n "${armtabpid:-}" ] && kill "$armtabpid" 2>/dev/null; rm -rf "$repo" "$runs" "$WS/plans/$slug"; rm -f "$conf"' EXIT
 fail() { echo "chain-watch check FAILED: $1"; printf '%s\n' "${out:-}"; exit 1; }
 git -C "$repo" init -q -b main
 git -C "$repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
@@ -33,10 +33,18 @@ printf '%s\n' "$@" >> "$STANDIN_LOG/opencode.args"
 printf '%s' "${OPENCODE_PASSWORD:-${OPENCODE_SERVER_PASSWORD:-}}" > "$STANDIN_LOG/opencode.password"
 echo '{"type":"step_start","sessionID":"ses_x"}'
 EOF
-chmod +x "$bin/systemd-run" "$bin/systemctl" "$bin/opencode"
+cat > "$bin/opencode-alt" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >> "$STANDIN_LOG/opencode-alt.args"
+echo '{"type":"step_start","sessionID":"ses_x"}'
+EOF
+chmod +x "$bin/systemd-run" "$bin/systemctl" "$bin/opencode" "$bin/opencode-alt"
 export PATH="$bin:$PATH" STANDIN_LOG="$log" WS_PROJECT="$slug" WS_WAKE_UNIT_DIR="$repo/systemd"
 export WS_WAKE_URL=http://127.0.0.1:1 WS_WAKE_RETRY_DELAY=0 WS_OPENCODE_LINE="${WS_OPENCODE_LINE:-1}"
-unset OPENCODE_SERVER_PASSWORD OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD
+unset OPENCODE_SERVER_PASSWORD OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD WS_OPENCODE_BIN
+# The watchdog's wake resolves `current` from the session the client recorded, not from this suite's own shell: a suite
+# run inside an OpenCode session carries that session's id, which the stub client below must not inherit.
+unset OPENCODE_SESSION_ID WS_TAB_PID WS_TAB_SLUG
 # A 2.x watchdog reads the service's password from XDG_STATE_HOME; this case's own empty state directory keeps the
 # machine's real service password out of the assertions below.
 export XDG_STATE_HOME="$repo/state"
@@ -87,7 +95,7 @@ printf '{"url":"http://127.0.0.1:1","password":"cw-svc-pw","pid":4243}\n' > "$XD
 # A file an earlier arm wrote named the password variable itself; the arm replaces it rather than appending to it.
 printf 'OPENCODE_PASSWORD=old-shape-pw\n' > "$penv"; chmod 600 "$penv"
 : > "$log/systemctl.args"
-out=$(WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "a 2.x arm with a service password failed: $out"
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "a 2.x arm with a service password failed: $out"
 [ -f "$penv" ] || fail "the 2.x arm wrote no environment file"
 [ "$(stat -c %a "$penv")" = 600 ] || fail "the environment file is not 0600: $(stat -c %a "$penv")"
 [ "$(wc -l < "$penv")" = 1 ] || fail "the arm kept an older file's line: $(cat "$penv")"
@@ -97,20 +105,23 @@ grep -q 'PassEnvironment' "$service" && fail "the 2.x unit still depends on the 
 grep -q 'cw-svc-pw' "$service" && fail "the password is in the unit file"
 grep -q 'cw-svc-pw' "$log/systemctl.args" && fail "the password reached systemctl"
 grep -rq 'cw-svc-pw' "$log" && fail "the password reached the stand-ins' log"
-out=$(WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --disarm 2>&1) || fail "disarm a 2.x watchdog: $out"
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" --disarm 2>&1) || fail "disarm a 2.x watchdog: $out"
 [ -e "$penv" ] && fail "disarm left the environment file"
 echo "chain-watch --arm keeps the 2.x service password in a 0600 environment file, and --disarm removes it ok"
 
+# The 2.x cases drive the send with WS_WAKE_SEND=run: this check proves the watchdog's wiring (the message it builds,
+# the session it targets, the password it resolves) against the opencode stand-in, while the default API send and its
+# HTTP request are wake-check.sh's cases.
 # The fired wake resolves the current password from the service state file, not the copy the arm wrote: a watchdog
 # armed while the file held one value still authenticates after the service rewrote it. The arm-time copy is checked
 # second, with the state file gone: the fire then falls back to it.
 printf '{"url":"http://127.0.0.1:1","password":"cw-arm-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
-out=$(WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "an arm before the rewrite: $out"
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "an arm before the rewrite: $out"
 grep -qx 'WS_WAKE_FALLBACK_PASSWORD=cw-arm-pw' "$penv" || fail "the arm did not copy the armed password: $(cat "$penv")"
 printf '{"url":"http://127.0.0.1:1","password":"cw-after-restart-pw","pid":5252}\n' > "$XDG_STATE_HOME/opencode/service.json"
 echo "stopped 12:30 step: after a service restart" > "$runs/chain.status"
 rm -f "$log/opencode.args" "$log/opencode.password"
-out=$(WS_OPENCODE_LINE=2 WS_WAKE_FALLBACK_PASSWORD=cw-arm-pw "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run WS_WAKE_FALLBACK_PASSWORD=cw-arm-pw "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
   || fail "a fired watchdog after a password change failed: $out"
 [ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-after-restart-pw ] \
   || fail "the fired wake used a stale password: '$(cat "$log/opencode.password" 2>/dev/null)'"
@@ -118,17 +129,109 @@ grep -q 'Chain watchdog: stopped 12:30 step: after a service restart' "$log/open
 rm -f "$XDG_STATE_HOME/opencode/service.json"
 echo "stopped 12:40 step: no state file" > "$runs/chain.status"
 rm -f "$log/opencode.args" "$log/opencode.password"
-out=$(WS_OPENCODE_LINE=2 WS_WAKE_FALLBACK_PASSWORD=cw-arm-pw "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run WS_WAKE_FALLBACK_PASSWORD=cw-arm-pw "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
   || fail "a fired watchdog with no state file failed: $out"
 [ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-arm-pw ] \
   || fail "the armed fallback did not reach the wake: '$(cat "$log/opencode.password" 2>/dev/null)'"
 echo "chain-watch's fired wake reads the current service password, and falls back to the armed copy ok"
 rm -f "$runs/chain.status" "$runs/chain.notified"
 
+# An environment file from before the tab identity holds only the password fallback. check still loads it, so a
+# watchdog armed across that upgrade keeps firing; the state file is gone, so the wake uses this copy.
+printf 'WS_WAKE_FALLBACK_PASSWORD=cw-legacy-pw\n' > "$penv"; chmod 600 "$penv"
+rm -f "$XDG_STATE_HOME/opencode/service.json"
+printf 'stopped 12:50 step: legacy environment\n' > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
+out=$(env -u WS_WAKE_FALLBACK_PASSWORD WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+  || fail "check with an environment file from before the tab identity failed: $out"
+[ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-legacy-pw ] \
+  || fail "the legacy environment file's password did not reach the wake: '$(cat "$log/opencode.password" 2>/dev/null)'"
+echo "chain-watch reads an environment file from before it carried tab identity ok"
+rm -f "$runs/chain.status" "$runs/chain.notified"
+
+# The stop notice wakes the tab that armed the watchdog, not whichever tab last wrote the project's session.id and
+# oc.* files. The arm records the arming tab's identity in chain-watch.env, the unit reads it with EnvironmentFile=,
+# and a direct check reads the same file (the timer's service gets it from systemd).
+mkdir -p "$runs/tabs"
+sleep 30 & armtabpid=$!
+armtabstarted=$(ps -o lstart= -p "$armtabpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$armtabstarted" > "$runs/tab.$armtabpid"
+printf '7101\n' > "$runs/tabs/$armtabpid.port"
+( umask 077; printf 'cw-tab-a-pw\n' > "$runs/tabs/$armtabpid.password" )
+printf 'ses_tabb\n' > "$runs/session.id"
+printf '7102\n' > "$runs/oc.port"
+( umask 077; printf 'cw-tab-b-pw\n' > "$runs/oc.password" )
+printf '{"url":"http://127.0.0.1:7102","password":"cw-tab-b-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
+printf 'stopped 12:20 step: wake the armed tab\n' > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
+out=$(env -u WS_WAKE_URL WS_OPENCODE_LINE=2 WS_WAKE_SEND=run WS_TAB_PID="$armtabpid" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_taba \
+  "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "arming from tab A failed: $out"
+[ -f "$runs/chain-watch.env" ] || fail "the arm from tab A wrote no environment file"
+grep -qx "EnvironmentFile=$runs/chain-watch.env" "$service" \
+  || fail "the unit does not carry the arm-time tab environment: $(cat "$service")"
+grep -qx "WS_TAB_PID=$armtabpid" "$runs/chain-watch.env" \
+  || fail "the environment file does not name tab A: $(cat "$runs/chain-watch.env")"
+grep -qx "WS_TAB_SLUG=$slug" "$runs/chain-watch.env" \
+  || fail "the environment file does not name the tab's project: $(cat "$runs/chain-watch.env")"
+grep -qx 'OPENCODE_SESSION_ID=ses_taba' "$runs/chain-watch.env" \
+  || fail "the environment file does not name tab A's session: $(cat "$runs/chain-watch.env")"
+[ "$(stat -c %a "$runs/chain-watch.env")" = 600 ] \
+  || fail "the tab environment file is not 0600: $(stat -c %a "$runs/chain-watch.env")"
+out=$(env -u WS_WAKE_URL -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
+  WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+  || fail "check after arming from tab A failed: $out"
+grep -qx 'http://127.0.0.1:7101' "$log/opencode.args" \
+  || fail "the stop notice did not go to tab A's port: $(cat "$log/opencode.args")"
+[ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-tab-a-pw ] \
+  || fail "the stop notice did not use tab A's password: '$(cat "$log/opencode.password" 2>/dev/null)'"
+grep -qx 'ses_taba' "$log/opencode.args" \
+  || fail "the stop notice did not wake tab A's session: $(cat "$log/opencode.args")"
+echo "chain-watch's stop notice wakes the tab that armed it ok"
+kill "$armtabpid" 2>/dev/null; wait "$armtabpid" 2>/dev/null
+rm -f "$runs/tab.$armtabpid" "$runs/tabs/$armtabpid.port" "$runs/tabs/$armtabpid.password"
+armtabpid=""
+
+# A tab that closes after the arm leaves its record and session id behind. The fired check must ignore both and wake
+# the project's fallback, not the conversation the closed tab had open.
+printf 'ses_fallback\n' > "$runs/session.id"
+printf '7102\n' > "$runs/oc.port"
+( umask 077; printf 'cw-fallback-pw\n' > "$runs/oc.password" )
+sleep 30 & armtabpid=$!
+armtabstarted=$(ps -o lstart= -p "$armtabpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$armtabstarted" > "$runs/tab.$armtabpid"
+printf '7101\n' > "$runs/tabs/$armtabpid.port"
+( umask 077; printf 'cw-dead-tab-pw\n' > "$runs/tabs/$armtabpid.password" )
+out=$(env -u WS_WAKE_URL -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
+  WS_OPENCODE_LINE=2 WS_WAKE_SEND=run WS_TAB_PID="$armtabpid" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_deadt \
+  "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "arming from a tab that then closes failed: $out"
+grep -qx 'OPENCODE_SESSION_ID=ses_deadt' "$runs/chain-watch.env" \
+  || fail "the closed tab's arm did not record its session: $(cat "$runs/chain-watch.env")"
+kill "$armtabpid" 2>/dev/null; wait "$armtabpid" 2>/dev/null
+deadtabpid=$armtabpid; armtabpid=""
+printf 'stopped 12:25 step: the armed tab closed\n' > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
+out=$(env -u WS_WAKE_URL -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
+  WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+  || fail "check after the armed tab closed failed: $out"
+grep -qx 'http://127.0.0.1:7102' "$log/opencode.args" \
+  || fail "the closed tab's port was used: $(cat "$log/opencode.args")"
+grep -qx 'ses_fallback' "$log/opencode.args" \
+  || fail "the fallback session was not woken: $(cat "$log/opencode.args")"
+grep -q 'ses_deadt' "$log/opencode.args" \
+  && fail "the closed tab's session was woken: $(cat "$log/opencode.args")"
+[ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-fallback-pw ] \
+  || fail "the closed tab's password was used: '$(cat "$log/opencode.password" 2>/dev/null)'"
+[ ! -e "$runs/tab.$deadtabpid" ] || fail "the stale tab record was kept"
+echo "chain-watch's fired check ignores a closed armed tab and wakes the project fallback ok"
+rm -f "$runs/tab.$deadtabpid" "$runs/tabs/$deadtabpid.port" "$runs/tabs/$deadtabpid.password"
+printf 'ses_abc123\n' > "$runs/session.id"
+printf '4097\n' > "$runs/oc.port"
+rm -f "$runs/oc.password" "$runs/chain.status" "$runs/chain.notified"
+
 # No state file and no password variable: nothing to carry. The arm still succeeds and the unit names no environment
 # file, so a watchdog on a service with authentication off keeps firing.
 rm -f "$XDG_STATE_HOME/opencode/service.json"
-out=$(WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "an arm with no service password failed: $out"
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "an arm with no service password failed: $out"
 [ -f "$service" ] || fail "an arm with no service password wrote no service"
 [ -e "$penv" ] && fail "an arm with no service password wrote an environment file"
 grep -q 'EnvironmentFile' "$service" && fail "the unit names an environment file no arm wrote: $(cat "$service")"
@@ -144,10 +247,39 @@ grep -q 'cw-1x-pw' "$service" && fail "the 1.x password is in the unit file"
 grep -q 'cw-1x-pw' "$log/systemctl.args" && fail "the 1.x password reached systemctl"
 echo "chain-watch --arm on 1.x keeps its import-environment path and writes no file ok"
 
+# A selector exported from the environment (or from config.sh/config.local.sh by lib.sh) must reach the persistent unit,
+# which cannot inherit the arming shell's environment and whose user manager memory does not survive a reboot. The arm
+# writes it into the same 0600 environment file the unit reads.
+: > "$log/systemctl.args"; rm -f "$log/opencode-alt.args"
+out=$(WS_OPENCODE_BIN="$bin/opencode-alt" WS_OPENCODE_LINE=1 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) \
+  || fail "a 1.x arm with a selector failed: $out"
+[ -f "$penv" ] || fail "the selector arm wrote no environment file"
+[ "$(stat -c %a "$penv")" = 600 ] || fail "the selector environment file is not 0600: $(stat -c %a "$penv")"
+grep -qx "WS_OPENCODE_BIN=$bin/opencode-alt" "$penv" || fail "the environment file does not carry the selector: $(cat "$penv")"
+grep -qx "EnvironmentFile=$penv" "$service" || fail "the unit does not read the selector's environment file: $(cat "$service")"
+grep -qF "$bin/opencode-alt" "$service" && fail "the selector value is in the unit file"
+# The unit's file, loaded as systemd would, makes the wake this watchdog schedules run that client.
+echo "stopped 12:20 step: selector" > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode-alt.args"
+out=$(env -u WS_OPENCODE_BIN bash -c 'set -a; . "$1"; set +a; exec "$2" --project "$3"' _ "$penv" "$WS/scripts/chain-watch.sh" "$slug" 2>&1) \
+  || fail "a watchdog fired with the selector's environment file failed: $out"
+[ -s "$log/opencode-alt.args" ] || fail "the watchdog's wake did not run the selector's client: $(cat "$log/opencode.args" 2>/dev/null)"
+rm -f "$runs/chain.status" "$runs/chain.notified"
+# On 2.x the same file also carries the service password fallback, so both values reach the unit.
+printf '{"url":"http://127.0.0.1:1","password":"cw-sel-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
+out=$(WS_OPENCODE_BIN="$bin/opencode-alt" WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) \
+  || fail "a 2.x arm with a selector failed: $out"
+[ "$(wc -l < "$penv")" = 2 ] || fail "the 2.x selector file does not hold the password and selector: $(cat "$penv")"
+grep -qx 'WS_WAKE_FALLBACK_PASSWORD=cw-sel-pw' "$penv" || fail "the 2.x selector arm lost the password fallback: $(cat "$penv")"
+grep -qx "WS_OPENCODE_BIN=$bin/opencode-alt" "$penv" || fail "the 2.x selector arm did not write the selector: $(cat "$penv")"
+grep -qx "EnvironmentFile=$penv" "$service" || fail "the 2.x unit does not read the selector's environment file: $(cat "$service")"
+unset WS_OPENCODE_BIN
+echo "chain-watch --arm carries the client selector in the unit's environment file ok"
+
 # Left armed on the 2.x line with a password, so the finished-chain case below checks that a self-disarm removes the
 # environment file too.
 printf '{"url":"http://127.0.0.1:1","password":"cw-svc-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
-out=$(WS_OPENCODE_LINE=2 "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "re-arm with a password: $out"
+out=$(WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "re-arm with a password: $out"
 [ -f "$penv" ] || fail "the re-arm wrote no environment file"
 echo "chain-watch is armed with a password for the stop cases ok"
 

@@ -9,8 +9,9 @@
 # --print-prompt prints the reviewer's whole prompt and stops before running the reviewer.
 # --passes N (1-3, default WS_REVIEW_PASSES) runs N independent reviews and writes their union: every pass's blocking
 # findings and suggestions, deduped by file and a line within 5 for the same fault (blocking) or by line alone
-# (suggestions), a suggestion dropped when a blocking finding names the same fault, and the strictest verdict. Two or
-# three passes run at the same time and are unioned in pass order. Each pass keeps its own files beside the record
+# (suggestions), a suggestion dropped when a blocking finding names the same fault, and the strictest verdict. A branch
+# whose changed files are all `.md` reviews once unless --passes says otherwise; anything else uses WS_REVIEW_PASSES.
+# Two or three passes run at the same time and are unioned in pass order. Each pass keeps its own files beside the record
 # (<record>.pass<i>.json and its .raw); a pass retried once writes <record>.pass<i>.retry1.json.raw and
 # <record>.pass<i>.retry1.err beside them, so no attempt truncates a log another attempt may still be writing. Every
 # record carries `passes`: 1 for a one-pass review,
@@ -30,20 +31,45 @@ while [ $# -gt 0 ]; do case "$1" in
   --agent) agent="$2"; agent_reason="--agent"; shift 2 ;; --worktree) wt_override="$2"; shift 2 ;; --base) base_override="$2"; shift 2 ;;
   --out) out_base="$2"; shift 2 ;; --print-prompt) show_prompt=true; shift ;; *) break ;; esac; done
 name="${1:?usage: review.sh [flags] <name>}"
-if [ -z "$passes_flag" ]; then
-  if [ -n "$out_base" ]; then passes=1; else passes="${WS_REVIEW_PASSES:-1}"; fi
-fi
-case "$passes" in 1|2|3) ;; *) die "--passes and WS_REVIEW_PASSES take 1, 2 or 3, not '$passes'" ;; esac
+# A branch is docs-only when its diff is not empty and every changed path ends in `.md`; any script, bin, config,
+# project entry or test file makes it code. This decides the pass count only, not the review agent.
+docs_only_branch() { # <changed files, one per line>
+  local path any=""
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    any=1
+    case "$path" in *.md) ;; *) return 1 ;; esac
+  done <<< "$1"
+  [ -n "$any" ]
+}
 case "${WS_REVIEW_SHADOW:-}" in ""|opencode) ;; *) die "WS_REVIEW_SHADOW is '${WS_REVIEW_SHADOW}'; set it to opencode or leave it empty" ;; esac
 load_project "$slug"; wt="${wt_override:-$(worktree_dir "$name")}"; br="$(branch_of "$name")"
 [ -d "$wt" ] || die "no worktree for $name"
 [ "$(git -C "$wt" status --short -uno | wc -l)" -eq 0 ] || die "worktree has modified tracked files; commit or discard first"
 unt=$(git -C "$wt" status --short | grep -c "^??" || true); [ "$unt" -gt 0 ] && note "$unt untracked file(s) in the worktree are not part of the branch"
+# A review of the branch has no builder run pid of its own: record one for the time it runs, so `ws watch` shows
+# the pass it is on and a dead process leaves nothing to mistake for a live review. A review written beside another
+# record (review-compare, a shadow) belongs to that record, not to the branch's own live review, so it writes none.
+if [ -z "$out_base" ]; then
+  echo $$ > "$RUNS/$name.review.pid"
+  trap 'rm -f "$RUNS/$name.review.pid"' EXIT
+fi
 tip=$(git -C "$wt" rev-parse HEAD); base="${base_override:-$(git -C "$PROJECT_PATH" merge-base "$PROJECT_BRANCH" "$br")}"
 [ -n "$base" ] || die "no merge base for $br"
 [ "$tip" != "$base" ] || die "branch $br has no commits beyond $PROJECT_BRANCH"
 stat=$(git -C "$PROJECT_PATH" diff --stat "$base" "$tip" | tail -40)
 files=$(git -C "$PROJECT_PATH" diff --name-only "$base" "$tip")
+if [ -z "$passes_flag" ]; then
+  if [ -n "$out_base" ]; then
+    passes=1
+  elif docs_only_branch "$files"; then
+    passes=1
+    note "docs-only branch: one review pass"
+  else
+    passes="${WS_REVIEW_PASSES:-1}"
+  fi
+fi
+case "$passes" in 1|2|3) ;; *) die "--passes and WS_REVIEW_PASSES take 1, 2 or 3, not '$passes'" ;; esac
 if [ -z "$agent_reason" ]; then
   agent=$(auto_review_agent "$files")
   have_claude=""; have_opencode=""
@@ -56,6 +82,7 @@ if [ -z "$agent_reason" ]; then
   else agent_reason="branch changes files outside the docs paths"; fi
 fi
 case "$agent" in claude|opencode) ;; *) die "unknown agent '$agent' (claude or opencode)" ;; esac
+[ "$agent" = opencode ] && opencode_bin >/dev/null
 note "review agent: $agent ($agent_reason)"
 if [ "$agent" = opencode ]; then
   # A review model for OpenCode is a provider/model ID, and has no light-track alias of its own.
@@ -172,6 +199,14 @@ In the JSON, \`blocking\` and \`suggestions\` are always arrays: write \`[]\`, n
 
 The full diff is $diff_where $capped. Read any changed file in full with Read when you need context. Logs and renders the builder saved are under ${evidence_dir} in the worktree (untracked, so not in the diff); read them there."
 if $show_prompt; then printf '%s\n' "$prompt"; exit 0; fi
+# A Claude review spends Claude money like ws claude and a Claude builder, so it honours the same day cap. Several
+# passes start one client each, so the check sees the whole spend the review is about to make, not one pass's share.
+# The rows themselves are appended per attempt from run_pass (see record_review_spend): the preflight orders the
+# budget × passes check before any attempt, and moving that append into one of the pass branches would hide the
+# single-pass path and every failed attempt from the next check.
+if [ "$agent" = claude ]; then
+  claude_cap_check "$(LC_ALL=C awk -v b="$budget" -v p="${passes:-1}" 'BEGIN { printf "%g", b * p }')"
+fi
 out="$RUNS/$name.review.json"; errf="$RUNS/$name.review.err"; mdf="$RUNS/$name.review.md"
 if [ -n "$out_base" ]; then out="$out_base.json"; errf="$out_base.err"; mdf="$out_base.md"; fi
 oc_config="$RUNS/$name.opencode-review.json"
@@ -187,15 +222,23 @@ review_result_lines() { # <raw>
 }
 review_last_result_line() { review_result_lines "$1" | tail -1; }
 review_structured_output() { review_result_lines "$1" | jq -c 'select(.structured_output != null) | .structured_output' 2>/dev/null | tail -1; }
+# One Claude pass attempt's spend goes to the day-cap ledger here, inside run_pass, so every path that runs an
+# attempt records exactly one row: the single-pass path, each pass of a multi-pass review and each retry. A failed
+# attempt appends before it returns, with the budget and unknown-cost, because a killed or failed pass spent up to
+# its budget and must stay visible to the next preflight. An OpenCode review appends nothing.
+record_review_spend() { # <result json holding total_cost_usd, is_error and api_error_status>
+  [ "$agent" = claude ] || return 0
+  claude_ledger_append "$SLUG" "$name" review "$budget" "$1"
+}
 # One review on the chosen agent, logged to <raw> and <err>. A retry names the attempt it repeats in <earlier raw>,
 # newest first; the review is taken from the first of those logs that holds one, so a retry that wrote nothing usable
-# does not throw away the attempt's review. Sets so (the structured review), result_line (OpenCode's result event) and
-# pass_cost; returns 2 after printing why when no log gave a review.
+# does not throw away the attempt's review. Sets so (the structured review), result_line (OpenCode's result event),
+# pass_cost, pass_cost_estimate and pass_cost_reason; returns 2 after printing why when no log gave a review.
 run_pass() { # <raw> <err> <opencode config> <opencode prompt> [<earlier attempt raw>...]
-  local raw="$1" err="$2" cfg="$3" pf="$4" fallback r rs
+  local raw="$1" err="$2" cfg="$3" pf="$4" fallback r rs found_raw reported_cost cost_value cost_estimate cost_reason
   local -a cmd raws
   raws=("$raw"); shift 4; raws+=("$@")
-  result_line=""; so=""
+  result_line=""; so=""; found_raw="$raw"
   if [ "$agent" = opencode ]; then
     # A 2.x review runs from the workspace (see opencode-review.sh), so its config grants read access to the
     # branch's worktree as an external directory; a 1.x review still runs inside the worktree and needs no grant.
@@ -228,11 +271,11 @@ run_pass() { # <raw> <err> <opencode config> <opencode prompt> [<earlier attempt
     [ -f "$r" ] || continue
     if [ "$agent" = opencode ]; then
       rs=$(review_structured_output "$r")
-      if [ -n "$rs" ]; then so="$rs"; result_line=$(review_last_result_line "$r"); break; fi
-      [ -n "$result_line" ] || result_line=$(review_last_result_line "$r")
+      if [ -n "$rs" ]; then so="$rs"; result_line=$(review_last_result_line "$r"); found_raw="$r"; break; fi
+      [ -n "$result_line" ] || { result_line=$(review_last_result_line "$r"); found_raw="$r"; }
     else
       rs=$(jq -c '.structured_output // empty' "$r" 2>/dev/null)
-      if [ -n "$rs" ] && [ "$rs" != "null" ]; then so="$rs"; break; fi
+      if [ -n "$rs" ] && [ "$rs" != "null" ]; then so="$rs"; found_raw="$r"; break; fi
     fi
   done
   if [ -z "$so" ] || [ "$so" = "null" ]; then
@@ -241,9 +284,32 @@ run_pass() { # <raw> <err> <opencode config> <opencode prompt> [<earlier attempt
     else
       echo "review failed: $(jq -r '.result // .subtype // "no output"' "$raw" 2>/dev/null | head -c 300)"
     fi
-    tail -n 5 "$err"; return 2
+    tail -n 5 "$err"
+    # The raw result may already carry the spend and a usage-limit reply, even with no review in it: hand the ledger
+    # what the client actually said, so a reported cost is not replaced by the budget.
+    record_review_spend "$(jq -c '{total_cost_usd: (.total_cost_usd // null), is_error: (.is_error // false), api_error_status: (.api_error_status // null)}' "$raw" 2>/dev/null || echo '{}')"
+    return 2
   fi
-  if [ "$agent" = opencode ]; then pass_cost=$(printf '%s' "$result_line" | jq -r '.total_cost_usd // "?"' 2>/dev/null); else pass_cost=$(jq -r '.total_cost_usd // "?"' "$raw" 2>/dev/null); fi
+  # The client's own reported cost is the displayed cost only when it is positive: a raw that stores total_cost_usd 0
+  # (a subscription) carries no measured cost, so the line prices its token classes and marks the estimate ~, or prints
+  # ? with the reason. The reported value is kept separately for the ledger below, which books what the client said.
+  reported_cost=$(jq -s -r '[.[] | select((.total_cost_usd | type) == "number") | .total_cost_usd] | last // empty' \
+    "$found_raw" 2>/dev/null || true)
+  if [ -n "$reported_cost" ] && awk -v c="$reported_cost" 'BEGIN { exit !(c + 0 > 0) }'; then
+    cost_value="$reported_cost"; cost_estimate=false; cost_reason=""
+  else
+    IFS='|' read -r cost_value cost_estimate cost_reason <<< "$(measure_run_cost "$found_raw")"
+  fi
+  pass_cost="${cost_value:-?}"
+  pass_cost_estimate=false
+  if [ "$cost_estimate" = true ] && [ -n "$cost_value" ]; then pass_cost_estimate=true; fi
+  pass_cost_reason="$cost_reason"
+  pass_cost_display=$(cost_display "$cost_value" "$cost_estimate" "$cost_reason")
+  # The ledger is Claude spend only; record_review_spend returns at once for another agent. It receives the reported
+  # value, including a stored 0, while the display above may show a token-priced estimate: an estimate never reaches
+  # the cap's arithmetic, and a subscription's reported 0 is booked as 0 rather than the budget. No numeric report
+  # leaves the ledger its budget/unknown-cost fallback.
+  record_review_spend "$(jq -n --arg c "$reported_cost" '{total_cost_usd: ($c | tonumber?)}')"
 }
 # One pass in its own subshell: run it, write its record, then leave its cost and status in files keyed by the pass.
 # The passes share no state beyond these files, so they can run at the same time without overwriting each other's
@@ -255,12 +321,14 @@ run_pass_job() { # <i> <status file> <cost file> <raw> <err> <opencode config> <
   run_pass "$4" "$5" "$6" "$7" "${@:8}" || { echo "fail" > "$status"; return 2; }
   jq -n --arg sha "$tip" --arg when "$(now_local)" --argjson r "$so" '{reviewed_sha:$sha, when:$when} + $r' > "$pass_out" \
     || { echo "fail" > "$status"; return 2; }
-  printf '%s\n' "$pass_cost" > "$costf"
+  # The value stays first so watch.sh's spend reads it; the second line carries whether it was priced from tokens, and
+  # the third the reason no source could price it, so a live surface can print both.
+  printf '%s\n%s\n%s\n' "$pass_cost" "$pass_cost_estimate" "$pass_cost_reason" > "$costf"
   echo "ok" > "$status"
 }
 if [ "$passes" -eq 1 ]; then
   run_pass "$out.raw" "$errf" "$oc_config" "$oc_prompt" || exit 2
-  cost="$pass_cost"
+  cost="$pass_cost"; cost_text="$pass_cost_display"
 else
   [ "$agent" = claude ] && note "$passes passes on claude: this review costs $passes Claude reviews"
   pass_pids=()
@@ -308,7 +376,9 @@ else
     note "pass $i of $passes: $(jq -r '.verdict' "$pass_out"), $(jq '.blocking | length' "$pass_out") blocking"
   done
   so=$(python3 -I "$WS/scripts/review_match.py" union "${union_args[@]}") || die "could not union the $passes review passes"
-  cost=$(jq -r '.total_cost_usd' <<< "$so")
+  cost=$(jq -r '.total_cost_usd // empty' <<< "$so")
+  if [ -n "$cost" ]; then cost_text=$(cost_display "$cost" "$(jq -r '.cost_estimated // false' <<< "$so")" "")
+  else cost="?"; cost_text="? (unmeasured: $(jq -r '.cost_unmeasured // 1' <<< "$so") pass(es) have no cost)"; fi
 fi
 [ ! -f "$out" ] || keep_review_round "$out" "$mdf"
 jq -n --arg sha "$tip" --arg when "$(now_local)" --argjson passes "$passes" --argjson r "$so" \
@@ -322,7 +392,7 @@ verdict=$(jq -r '.verdict' "$out")
   # Every evidence-claim FLAG repeats here whatever the reviewer's summary says, so a flag cannot be dropped
   # silently: a reviewer may disagree with one in writing, never leave it out.
   echo; echo "## Evidence claims"; if grep -qE '^FLAG' "$ec_file" 2>/dev/null; then grep -E '^FLAG' "$ec_file" | sed 's/^/- /'; else printf -- '- %s\n' "$(head -1 "$ec_file" 2>/dev/null)"; fi
-  echo; echo "cost=\$$cost  reviewed_sha=$tip"
+  echo; echo "cost=$cost_text  reviewed_sha=$tip"
 } > "$mdf"
 cat "$mdf"
 # The deciding review's verdict, count and findings, taken while this file is still this SHA's review: a chain's

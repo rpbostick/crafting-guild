@@ -35,13 +35,18 @@ record_row() { # <shadow verdict> <shadow blocking> <named> <shadow-only> <cost>
     "$claude_verdict" "$claude_blocking" "$1" "$2" "$3" "$4" "$5" >> "$tsv"
   exec 8>&-
 }
-shadow_cost() { # <review-out-base>
-  local base="$1" cost=""
-  [ -f "$base.md" ] && cost=$(sed -n 's/^cost=\$\([^ ]*\).*/\1/p' "$base.md" | head -1)
-  if [ -z "$cost" ] && [ -f "$base.raw" ]; then
-    cost=$(grep '"type":"result"' "$base.raw" | tail -1 | jq -r '.total_cost_usd // empty' 2>/dev/null)
-  fi
-  printf '%s' "${cost:-?}"
+shadow_cost() { # <review-out-base>: the cost as the result line prints it, so a reader sees how it was measured
+  local base="$1" raw value estimate reason="no review log"
+  for raw in "$base.json.raw" "$base.raw"; do
+    [ -f "$raw" ] || continue
+    IFS='|' read -r value estimate reason <<< "$(measure_run_cost "$raw")"
+    if [ -n "$value" ]; then
+      cost_display "$value" "$estimate" "$reason"
+      return 0
+    fi
+    reason="${reason:-no cost on this log}"
+  done
+  cost_display "" false "$reason"
 }
 # A detached checkout has no .ws-evidence/, and a review without it reads every logged claim as unbacked. The
 # builder's worktree goes first; a merge or a bench pass may already have moved its evidence to the kept copy.
@@ -85,13 +90,13 @@ run_shadow() {
     claude_json=$(jq -c '[.blocking[]? | {file, line, why}]' "$claude" 2>/dev/null) || claude_json=""
   fi
   if [ -z "$claude_json" ]; then
-    record_row error 0 0 0 "?"
+    record_row error 0 0 0 "$(cost_display "" false "no review log")"
     echo "review-shadow: cannot read the deciding review's findings from $claude"
     exit 0
   fi
   mkdir -p "$RUNS/shadow"
   if ! sha_full=$(git -C "$PROJECT_PATH" rev-parse --verify "$sha^{commit}" 2>/dev/null); then
-    record_row error 0 0 0 "?"
+    record_row error 0 0 0 "$(cost_display "" false "no review log")"
     echo "review-shadow: no commit $sha in $PROJECT_PATH"
     exit 0
   fi
@@ -99,7 +104,7 @@ run_shadow() {
   # A scratch checkout, never the builder's worktree: a merge may remove that while this review still runs.
   trap 'git -C "$PROJECT_PATH" worktree remove --force "$scratch" 2>/dev/null; true' EXIT
   if ! git -C "$PROJECT_PATH" worktree add -q --detach "$scratch" "$sha_full"; then
-    record_row error 0 0 0 "?"
+    record_row error 0 0 0 "$(cost_display "" false "no review log")"
     echo "review-shadow: could not check out $sha in $scratch"
     exit 0
   fi
@@ -121,7 +126,7 @@ run_shadow() {
   soonly=$(review_shadow_only_count "$claude_json" "$out_base.json")
   cost=$(shadow_cost "$out_base")
   record_row "$verdict" "$blocking" "$named" "$soonly" "$cost"
-  echo "review-shadow: $name $(short "$sha"): $verdict, $blocking blocking, $named Claude finding(s) named, cost \$$cost"
+  echo "review-shadow: $name $(short "$sha"): $verdict, $blocking blocking, $named Claude finding(s) named, cost $cost"
 }
 pct() { # <part> <whole>
   local part="$1" whole="$2"

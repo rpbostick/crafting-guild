@@ -22,7 +22,8 @@ base="${base_override:-$(git -C "$PROJECT_PATH" merge-base "$PROJECT_BRANCH" "$b
 flags=0; flag() { echo "FLAG  rule $1: $2"; flags=$((flags+1)); }; ok() { echo "ok    rule $1: $2"; }
 # Added lines as "file<TAB>line", without the files that are intended credits.
 mapfile -t exempt < <(attribution_exempt)
-added=$(git -C "$PROJECT_PATH" diff -U0 "$base" "$tip" -- . "${exempt[@]}" | awk '/^\+\+\+ /{f=substr($0,7); next} /^\+/{print f"\t"substr($0,2)}')
+difftext=$(git -C "$PROJECT_PATH" diff -U0 "$base" "$tip" -- . "${exempt[@]}")
+added=$(printf '%s\n' "$difftext" | awk '/^\+\+\+ /{f=substr($0,7); next} /^\+/{print f"\t"substr($0,2)}')
 changed=$(git -C "$PROJECT_PATH" diff --name-status "$base" "$tip")
 
 # Rule 4: paths named in added prose (markdown, comments) exist at the tip.
@@ -30,11 +31,136 @@ changed=$(git -C "$PROJECT_PATH" diff --name-status "$base" "$tip")
 # Prose only: a committed data file (a JSON export, a mesh) has thousands of lines and no paths to check; feeding
 # them through this per-line loop made one 24 MB export take minutes.
 prose=$(printf '%s\n' "$added" | awk -F'\t' '$1 ~ /\.(md|markdown|rst|txt|py|sh|bash|ts|tsx|js|jsx|ya?ml|toml|cfg|ini)$/')
+# Backticked spans without the backticks, in pure bash: the prose loop sees every added line, so spawning grep/tr/sed
+# per line was seconds on a branch with many of them.
+spans_of() { # <text>; sets spans
+  local rest="$1"
+  spans=()
+  while [[ "$rest" =~ \`([^\`]*)\` ]]; do
+    spans+=("${BASH_REMATCH[1]}")
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
+  done
+}
 missing=$(printf '%s\n' "$prose" | while IFS=$'\t' read -r file line; do
-  printf '%s\n' "$line" | grep -oE '`[A-Za-z0-9_./-]+/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,5}`' | tr -d '`' | sed "s|^|$(dirname "$file")\t|"; done | sort -u | while IFS=$'\t' read -r dir p; do
-  case "$p" in /*|*://*|*'*'*) continue ;; esac
+  case "$line" in *'`'*) ;; *) continue ;; esac
+  case "$file" in */*) dir=${file%/*} ;; *) dir=. ;; esac
+  spans_of "$line"
+  for span in "${spans[@]}"; do
+    [[ "$span" =~ ^[A-Za-z0-9_./-]+/[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,5}(:[0-9]+(-[0-9]+)?)?$ ]] || continue
+    p="$span"
+    [[ "$p" =~ ^(.*):[0-9]+(-[0-9]+)?$ ]] && p="${BASH_REMATCH[1]}"
+    printf '%s\t%s\n' "$dir" "$p"
+  done
+done | sort -u | while IFS=$'\t' read -r dir p; do
+  case "$p" in
+    /*|*://*|*'*'*) continue ;;
+    node_modules/*|*/node_modules/*|.ws-evidence/*|*/.ws-evidence/*|vendor/*|*/vendor/*|third_party/*|*/third_party/*|third-party/*|*/third-party/*|.venv/*|*/.venv/*) continue ;;
+  esac
   for c in "$p" "$dir/$p"; do git -C "$wt" cat-file -e "$tip:$c" 2>/dev/null || [ -e "$wt/$c" ] && continue 2; done; echo "$p"; done | head -10 | paste -sd' ')
-[ -n "$missing" ] && flag 4 "paths named in added lines that are not in the branch: $missing" || ok 4 "every backticked path in added lines exists"
+[ -n "$missing" ] && flag 4 "paths named in added lines that are not in the branch: $missing"
+
+# Rule 4, citations: a backticked `path:NNN` or `path:NNN-MMM` names a line that exists at the tip, and an
+# identifier backticked on the same added line occurs within 3 lines of that cite. The path check above only sees a
+# backticked path containing a slash; a cite whose path cannot be resolved, including a bare `README.md:999`, is
+# flagged here as not in the branch. A dependency, evidence or vendored tree is not the product. Files are read once
+# and cached: a big cited file would otherwise be re-read for every cite and identifier on the line.
+declare -A cited_text=() cited_count=()
+cited_load() { # <repo-relative path> at the tip
+  local p="$1"
+  [ -n "${cited_count[$p]+x}" ] && return 0
+  if git -C "$wt" cat-file -e "$tip:$p" 2>/dev/null; then
+    cited_text[$p]=$(git -C "$wt" show "$tip:$p" 2>/dev/null || true)
+    # Count the raw output: the command substitution above strips trailing newlines, so a file ending in a blank
+    # line would lose that line from the count and its true last line would be flagged past the end.
+    cited_count[$p]=$(git -C "$wt" show "$tip:$p" 2>/dev/null | awk 'END{print NR}')
+  elif [ -f "$wt/$p" ]; then
+    cited_text[$p]=$(<"$wt/$p")
+    cited_count[$p]=$(awk 'END{print NR}' "$wt/$p")
+  else
+    return 1
+  fi
+}
+cited_resolve() { # <citing dir> <path>; 0 resolved, 1 unresolved, 2 deliberately skipped
+  local dir="$1" p="$2" c skipped=0
+  case "$p" in /*|*://*|*'*'*) return 2 ;; esac
+  for c in "$p" "$dir/$p"; do
+    case "$c" in
+      node_modules/*|*/node_modules/*|.ws-evidence/*|*/.ws-evidence/*|vendor/*|*/vendor/*|third_party/*|*/third_party/*|third-party/*|*/third-party/*|.venv/*|*/.venv/*) skipped=1; continue ;;
+    esac
+    if git -C "$wt" cat-file -e "$tip:$c" 2>/dev/null || [ -f "$wt/$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  [ "$skipped" = 1 ] && return 2
+  return 1
+}
+skip_id=" bash sh node npm npx python3 python jq git sed awk grep ls cat stat sha256sum file head tail sort uniq diff cut tr find cp mkdir touch make cargo go pytest jest curl wget ws-run "
+declare -A cite_sev=() cite_msg=()
+cite_order=()
+cite_add() { # <severity> <citing file> <message>
+  local sev="$1" file="$2" msg="$3"
+  if [ -z "${cite_sev[$file]+x}" ]; then
+    cite_sev[$file]=$sev
+    cite_order+=("$file")
+  elif [ "$sev" -gt "${cite_sev[$file]}" ]; then
+    cite_sev[$file]=$sev
+  fi
+  if [ -n "${cite_msg[$file]:-}" ]; then cite_msg[$file]+="; $msg"; else cite_msg[$file]="$msg"; fi
+}
+while IFS=$'\t' read -r cfile cline ctext; do
+  [ -n "$cfile" ] || continue
+  case "$ctext" in *'`'*) ;; *) continue ;; esac
+  case "$cfile" in */*) cdir=${cfile%/*} ;; *) cdir=. ;; esac
+  spans_of "$ctext"
+  [ ${#spans[@]} -gt 0 ] || continue
+  cites=()
+  for span in "${spans[@]}"; do
+    [[ "$span" =~ ^.+:[0-9]+(-[0-9]+)?$ ]] && cites+=("$span")
+  done
+  [ ${#cites[@]} -gt 0 ] || continue
+  for cite in "${cites[@]}"; do
+    cpath=${cite%:*}; crange=${cite##*:}
+    lo=${crange%%-*}; hi=${crange##*-}
+    resolved=$(cited_resolve "$cdir" "$cpath"); crc=$?
+    if [ "$crc" -eq 2 ]; then continue; fi # a URL, glob or dependency/evidence path is not the product
+    if [ "$crc" -ne 0 ]; then
+      cite_add 0 "$cfile" "$cfile:$cline cites $cite, which is not in the branch"
+      continue
+    fi
+    cited_load "$resolved" || continue
+    count=${cited_count[$resolved]}
+    if [ "$hi" -gt "$count" ]; then
+      cite_add "$((hi-count))" "$cfile" "$cfile:$cline cites $cite, which has $count lines"
+      continue
+    fi
+    near_lo=$((lo-3)); [ "$near_lo" -lt 1 ] && near_lo=1; near_hi=$((hi+3))
+    near=$(printf '%s\n' "${cited_text[$resolved]}" | sed -n "${near_lo},${near_hi}p")
+    for span in "${spans[@]}"; do
+      [[ "$span" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+      [ ${#span} -ge 4 ] || continue
+      case "$skip_id" in *" $span "*) continue ;; esac
+      printf '%s\n' "${cited_text[$resolved]}" | grep -qw -- "$span" || continue
+      printf '%s\n' "$near" | grep -qw -- "$span" && continue
+      cite_add 0 "$cfile" "$cfile:$cline cites $cite for $span, which is not within 3 lines of it"
+      break
+    done
+  done
+done < <(printf '%s\n' "$difftext" | awk '
+  /^\+\+\+ /{ f=substr($0,7); next }
+  /^@@ /{ if (match($0, /\+[0-9]+/)) n=substr($0,RSTART+1,RLENGTH-1)+0; next }
+  /^\+/ && !/^\+\+\+/ { print f"\t"n"\t"substr($0,2); n++; next }
+  /^ /{ n++ }
+' | awk -F'\t' '$1 ~ /\.(md|markdown|rst|txt|py|sh|bash|ts|tsx|js|jsx|ya?ml|toml|cfg|ini)$/')
+# One FLAG per citing file, its cites joined on the line. The file's severity is its largest past-end overage, so
+# the worst files come first; a stale or unresolved cite has no overage and follows the past-end ones.
+cite_notes=$(
+  for cfile in "${cite_order[@]}"; do
+    printf '%s\t%s\n' "${cite_sev[$cfile]}" "${cite_msg[$cfile]}"
+  done | sort -t$'\t' -k1,1nr -s | cut -f2- | head -5
+)
+cite_notes=$(printf '%s\n' "$cite_notes" | sed '/^$/d')
+if [ -n "$cite_notes" ]; then
+  while IFS= read -r note; do flag 4 "$note"; done <<< "$cite_notes"
+fi
+[ -z "$missing" ] && [ -z "$cite_notes" ] && ok 4 "every non-skipped backticked path and cited line in added lines exists"
 
 # Rule 6: a deleted or renamed file is no longer referenced.
 dangling=$(printf '%s\n' "$changed" | awk '$1=="D"{print $2} $1 ~ /^R/{print $2}' | while read -r p; do

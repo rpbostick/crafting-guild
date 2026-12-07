@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 // The 2.x port of cold-start.js. OpenCode 2.x default-exports `{ id, setup }` and offers the same context as
@@ -93,7 +93,7 @@ async function readMemory(dir, cap) {
   return [MEMORY_HEADER, index.text, ...bodies, ...notes].join("\n\n");
 }
 
-function runScript(name, script, args, cwd, timeoutMs) {
+function runScript(name, script, args, cwd, timeoutMs, extraEnv = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let child;
@@ -118,7 +118,7 @@ function runScript(name, script, args, cwd, timeoutMs) {
     try {
       child = spawn("bash", [script, ...args], {
         cwd,
-        env: process.env,
+        env: { ...process.env, ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
@@ -152,11 +152,16 @@ export default {
     // orchestrator's brief or memory, so the plugin registers nothing there.
     if (process.env.WS_RUN_EVENTS) return;
     const options = ctx?.options ?? {};
-    const directory = options.directory ?? ctx?.location?.directory ?? process.cwd();
+    // A chat session runs in its own folder with the plugins loaded from the workspace: the chat folder is the
+    // project OpenCode reads (and writes) in, while the scripts, state and runs stay in the workspace.
+    const chat = (process.env.WS_CHAT_DIR ?? "").trim() !== "";
+    const directory = chat
+      ? (process.env.WS_CHAT_WORKSPACE ?? "").trim() || process.cwd()
+      : options.directory ?? ctx?.location?.directory ?? process.cwd();
     const script = options.script ?? join(directory, "scripts", "cold-start.sh");
     const settings = options.settings ?? join(directory, "scripts", "memory-settings.sh");
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : BRIEF_TIMEOUT_MS;
-    const slug = readSlug(directory, options.slug);
+    const slug = chat ? "chat" : readSlug(directory, options.slug);
     // A bad slug costs the session only the session.id record: a broken selection must not also cost it the brief.
     if (slug && !SLUG.test(slug)) {
       console.error(`cold-start: project '${slug}' is not a usable slug; the session id was not recorded`);
@@ -164,8 +169,13 @@ export default {
     const usableSlug = slug && SLUG.test(slug) ? slug : "";
     const contexts = new Map();
 
-    const readBrief = async () => {
-      const result = await runScript("cold-start", script, ["--brief"], directory, timeoutMs);
+    // The brief names the workspace's other live sessions, so it needs this session's own id to leave that line out;
+    // the id goes in WS_SESSION_ID for the one spawned run only.
+    const readBrief = async (sessionID) => {
+      const caller = sessionID && sessionID !== "unknown" ? { WS_SESSION_ID: sessionID } : {};
+      const result = await runScript("cold-start", script, ["--brief"], directory, timeoutMs, caller);
+      // A chat session's start is the one line cold-start.sh prints for it, with no header and no memory block.
+      if (chat) return result.ok ? result.text : failureNote(result.reason);
       return result.ok ? `${HEADER}\n${result.text}` : failureNote(result.reason);
     };
 
@@ -184,26 +194,54 @@ export default {
       }
     };
 
-    // `ws wake current` and `ws bg run --wake current` read runs/<slug>/session.id, since a session cannot otherwise
-    // name its own id. A missing project or runs directory skips it: the session must start whatever this does.
+    // `ws wake current` and `ws bg run --wake current` are the caller's own OPENCODE_SESSION_ID, which the client
+    // exports into every command it runs; runs/<slug>/session.id is the fallback for a shell the client did not start
+    // (cron, a systemd unit, a terminal), or one it exported no id into. Two tabs on one project both write that file,
+    // so the last tab to record itself wins for a shell that carries no id. A tab started by `ws oc` or `ws chat`
+    // exports WS_TAB_PID to the TUI and its shells on every path; the plugin resolves its directory to that workspace
+    // on the private-server and chat paths, so it records the id beside the project file under tabs/<pid>.session,
+    // and `ws sessions` can map that live tab to its conversation while a fire can tell a closed tab from one that
+    // never had an identity. On the 2.x shared-service fallback the plugin runs in the detached service, whose cwd is
+    // the user home, so it writes no tabs/<pid>.session there; the launcher still identifies the tab to a wake, and
+    // `ws sessions --record <pid>` writes that mapping by hand (scripts/sessions-list.sh says so in its usage). An arm
+    // does not read that file for the session id: the caller's own id is already exact, while a fire reads it to
+    // decide the send. A missing project or runs directory skips the write: the session must start whatever this does.
+    const tabPid = (process.env.WS_TAB_PID ?? "").trim();
+    const usableTabPid = /^[0-9]+$/.test(tabPid) ? tabPid : "";
+    if (tabPid && !usableTabPid) {
+      console.error(`cold-start: WS_TAB_PID '${tabPid}' is not a process id; the per-tab session id was not recorded`);
+    }
     const recorded = new Set();
     const recordSession = async (sessionID) => {
       if (!usableSlug || recorded.has(sessionID) || sessionID === "unknown") return;
       recorded.add(sessionID);
       const dir = join(directory, "runs", usableSlug);
-      const temp = join(dir, `.session.id.${process.pid}`);
-      try {
-        await writeFile(temp, `${sessionID}\n`);
-        await rename(temp, join(dir, "session.id"));
-      } catch {
-        await rm(temp, { force: true }).catch(() => {});
+      const writeAtomic = async (name, tempName) => {
+        const temp = join(dir, tempName);
+        try {
+          await writeFile(temp, `${sessionID}\n`);
+          await rename(temp, join(dir, name));
+        } catch {
+          await rm(temp, { force: true }).catch(() => {});
+        }
+      };
+      if (usableTabPid) {
+        try {
+          await mkdir(join(dir, "tabs"), { recursive: true });
+          await writeAtomic(`tabs/${usableTabPid}.session`, `tabs/.${usableTabPid}.session.${process.pid}`);
+        } catch {
+          // The project record below is what a shell without the tab identity reads; a tab record is the extra.
+        }
       }
+      await writeAtomic("session.id", `.session.id.${process.pid}`);
     };
 
     const contextFor = (sessionID) => {
       let context = contexts.get(sessionID);
       if (context === undefined) {
-        context = Promise.all([readBrief(), readMemoryBlock()]).then((blocks) => blocks.filter(Boolean));
+        context = chat
+          ? readBrief(sessionID).then((text) => [text].filter(Boolean))
+          : Promise.all([readBrief(sessionID), readMemoryBlock()]).then((blocks) => blocks.filter(Boolean));
         contexts.set(sessionID, context);
       }
       return context;

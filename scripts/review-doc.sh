@@ -162,13 +162,13 @@ review_last_result_line() { review_result_lines "$1" | tail -1; }
 review_structured_output() { review_result_lines "$1" | jq -c 'select(.structured_output != null) | .structured_output' 2>/dev/null | tail -1; }
 # One review pass, logged to <raw> and <err>. A retry names the attempt it repeats in <earlier raw>, newest first;
 # the review is taken from the first log that holds one, so a retry that wrote nothing usable does not throw away the
-# attempt's review. Sets so (the structured review), result_line and pass_cost; returns 2 after printing why when no
-# log gave a review.
+# attempt's review. Sets so (the structured review), result_line, pass_cost and pass_cost_estimate; returns 2 after
+# printing why when no log gave a review.
 run_pass() { # <raw> <err> <config> <prompt> [<earlier raw>...]
-  local raw="$1" err="$2" cfg="$3" pf="$4" r rs
+  local raw="$1" err="$2" cfg="$3" pf="$4" r rs found_raw cost_value cost_estimate cost_reason
   local -a cmd raws
   raws=("$raw"); shift 4; raws+=("$@")
-  result_line=""; so=""
+  result_line=""; so=""; found_raw="$raw"
   # Read-only and no shell at all: the reviewer recomputes from the rows in its prompt, so an interpreter that could
   # open a socket is not needed for the "no network" promise to hold. A 2.x review runs from the workspace, so its
   # config grants read access to the document's directory (and the workbook's and index's, when they sit elsewhere)
@@ -189,15 +189,20 @@ run_pass() { # <raw> <err> <config> <prompt> [<earlier raw>...]
   for r in "${raws[@]}"; do
     [ -f "$r" ] || continue
     rs=$(review_structured_output "$r")
-    if [ -n "$rs" ]; then so="$rs"; result_line=$(review_last_result_line "$r"); break; fi
-    [ -n "$result_line" ] || result_line=$(review_last_result_line "$r")
+    if [ -n "$rs" ]; then so="$rs"; result_line=$(review_last_result_line "$r"); found_raw="$r"; break; fi
+    [ -n "$result_line" ] || { result_line=$(review_last_result_line "$r"); found_raw="$r"; }
   done
   if [ -z "$so" ] || [ "$so" = "null" ]; then
     echo "review-doc failed: $(printf '%s' "$result_line" | jq -r '.result // .subtype // "no output"' 2>/dev/null | head -c 300)"
     tail -n 5 "$err"
     return 2
   fi
-  pass_cost=$(printf '%s' "$result_line" | jq -r '.total_cost_usd // "?"' 2>/dev/null)
+  IFS='|' read -r cost_value cost_estimate cost_reason <<< "$(measure_run_cost "$found_raw")"
+  pass_cost="${cost_value:-?}"
+  pass_cost_estimate=false
+  if [ "$cost_estimate" = true ] && [ -n "$cost_value" ]; then pass_cost_estimate=true; fi
+  pass_cost_reason="$cost_reason"
+  pass_cost_display=$(cost_display "$cost_value" "$cost_estimate" "$cost_reason")
 }
 # One pass in its own subshell: it writes its record, then leaves its cost and status in files keyed by the pass, so
 # passes share no state and can run at the same time.
@@ -207,12 +212,14 @@ run_pass_job() { # <i> <status file> <cost file> <raw> <err> <config> <prompt> [
   run_pass "$4" "$5" "$6" "$7" "${@:8}" || { echo "fail" > "$status"; return 2; }
   jq -n --arg doc "$doc" --arg sha "$doc_sha" --arg when "$(now_local)" --argjson r "$so" \
     '{doc:$doc, doc_sha256:$sha, when:$when} + $r' > "$pass_out" || { echo "fail" > "$status"; return 2; }
-  printf '%s\n' "$pass_cost" > "$costf"
+  # The value stays first so a reader of the cost file alone sees a number; the second line carries whether the pass
+  # was priced from token classes, and the third the reason no source could price it.
+  printf '%s\n%s\n%s\n' "$pass_cost" "$pass_cost_estimate" "$pass_cost_reason" > "$costf"
   echo ok > "$status"
 }
 if [ "$passes" -eq 1 ]; then
   run_pass "$out.raw" "$errf" "$oc_config" "$oc_prompt" || exit 2
-  cost="$pass_cost"
+  cost="$pass_cost"; cost_text="$pass_cost_display"
 else
   pass_pids=()
   for i in $(seq 1 "$passes"); do
@@ -256,7 +263,9 @@ else
     note "pass $i of $passes: $(jq -r '.verdict' "$pass_out"), $(jq '.blocking | length' "$pass_out") blocking"
   done
   so=$(python3 -I "$WS/scripts/review_match.py" union "${union_args[@]}") || tool_die "could not union the $passes document-review passes"
-  cost=$(jq -r '.total_cost_usd' <<< "$so")
+  cost=$(jq -r '.total_cost_usd // empty' <<< "$so")
+  if [ -n "$cost" ]; then cost_text=$(cost_display "$cost" "$(jq -r '.cost_estimated // false' <<< "$so")" "")
+  else cost="?"; cost_text="? (unmeasured: $(jq -r '.cost_unmeasured // 1' <<< "$so") pass(es) have no cost)"; fi
 fi
 # A meter failure is not a verdict: a run that cost past its budget is reported as a tool failure (exit 2), so an
 # over-budget stop cannot read as a clean document or a blocking one.
@@ -291,7 +300,7 @@ verdict=$(jq -r '.verdict' "$out")
   [ -z "$sources" ] || echo "- sources: $sources (sha256 $sources_sha)"
   echo; echo "## Blocking"; jq -r '.blocking[] | "- \(.file):\(.line) (rule \(.rule)): \(.why)"' "$out"; [ "$(jq '.blocking|length' "$out")" -eq 0 ] && echo "- none"
   echo; echo "## Suggestions (carry forward, do not block)"; jq -r '.suggestions[] | "- \(.file):\(.line): \(.why)"' "$out"; [ "$(jq '.suggestions|length' "$out")" -eq 0 ] && echo "- none"
-  echo; echo "cost=\$$cost  doc_sha256=$doc_sha"
+  echo; echo "cost=$cost_text  doc_sha256=$doc_sha"
 } > "$mdf"
 cat "$mdf"
 # Same severities as ws review: only merge is clean; a blocking verdict is the caller's work, not a tool failure.

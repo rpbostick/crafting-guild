@@ -25,6 +25,8 @@ and nothing switched until the bench matches the current line.
 - Install the new version in a throwaway prefix with `XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` under
   it; never test against `~/.local/share/opencode`: a 2.x start runs its database migrations there, so a 1.x session
   already using the same database can fail with `SQLiteError: database is locked`.
+- Point `WS_OPENCODE_BIN` at the throwaway binary; every builder, review, ask and wake run then launches it, and
+  `ws doctor` prints the resolved path and version. An unset or empty value is the `opencode` on PATH.
 
 ## 4. Line and instructions
 
@@ -45,12 +47,14 @@ and nothing switched until the bench matches the current line.
 
 - `ws doctor --parity` on the new line; `scripts/opencode_run.py` and the server probes against a live server;
   a builder dispatch, a two-pass review and a wake end to end; the full selftest.
+- `scripts/opencode-upgrade-smoke.sh <binary> <prefix>` runs one real builder task (an echo and a commit) on the
+  named install in its own XDG prefix and prints the version and result lines; `-` runs the PATH client instead.
 - The bench: the same recorded tasks and reviews, compared with the current line. The quality gate
   is the merge verdict rate and the findings named, not wall time alone.
 
 ## 7. Switch and roll back
 
-- Back up the OpenCode data directory before the first 2.x run; the database migration is one-way.
+- Back up the OpenCode data directory before the first 2.x run; the migration's direction is unresolved, so treat a 2.x start on the real data directory as a one-way step until it is measured on a copy.
 - Set the line, run the doctor and a smoke build, then the bench; keep the old binary and data backup until a
   week has passed.
 - Any step that fails: restore the data backup and set `WS_OPENCODE_LINE` back; do not leave a half-migrated

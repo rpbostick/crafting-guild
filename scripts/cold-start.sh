@@ -4,6 +4,12 @@
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 brief=false; [ "${1:-}" = "--brief" ] && brief=true && shift
+# A chat session with no slug has no project: one line names its folder and stops before state/current, the brief or a
+# plan is read. An explicit slug wins, so `ws status <slug>` in a chat tab prints that project's brief.
+if [ -n "${WS_CHAT_DIR:-}" ] && [ -z "${1:-}" ]; then
+  echo "chat: $WS_CHAT_DIR (not a project)"
+  exit 0
+fi
 slug="${1:-}"
 [ -z "$slug" ] && slug="${WS_PROJECT:-}"
 [ -z "$slug" ] && [ -f "$WS/state/current" ] && slug="$(head -n1 "$WS/state/current")"
@@ -42,10 +48,17 @@ echo "project: $SLUG at $PROJECT_PATH (branch $PROJECT_BRANCH; tests: ${TEST_CMD
 # Which project every ws command in this session will act on, and whether another session has moved the selection.
 if [ -n "${WS_PROJECT:-}" ]; then echo "selected: $WS_PROJECT, pinned to this session (WS_PROJECT)"; else echo "selected: $SLUG via state/current (not pinned: a terminal, or a session not started with ws <slug>)"; fi
 cur=$(head -n1 "$WS/state/current" 2>/dev/null || true)
-[ -n "${WS_PROJECT:-}" ] && [ -n "$cur" ] && [ "$cur" != "$WS_PROJECT" ] && echo "CONFLICT: state/current names '$cur' (another ws <slug> session is open). This session stays on $WS_PROJECT; terminal commands without --project will act on $cur."
+[ -n "${WS_PROJECT:-}" ] && [ -n "$cur" ] && [ "$cur" != "$WS_PROJECT" ] && echo "CONFLICT: state/current names '$cur' (another ws <slug> selection is open). This session is pinned to $WS_PROJECT and stays on it; commands without --project act on $cur (pass --project $WS_PROJECT to be explicit)."
 others=$(find "$WS/projects" -maxdepth 1 -name '*.conf' -printf '%f\n' 2>/dev/null | sort | sed 's/\.conf$//' | grep -vx "$SLUG" | paste -sd' ')
 [ -n "$others" ] && echo "other registered projects: $others (use ws --project <slug> to act on one)"
 echo "workspace: $WS (plans in plans/$SLUG, runs in runs/$SLUG, lessons in lessons/)"
+# From inside an OpenCode session, one line names the open and orphan conversations and the command that prunes them.
+# The guard on OPENCODE_SESSION_ID keeps a terminal or a test brief from waiting on a server this project never
+# started; a server that does not answer prints "unknown" and never fails the cold start.
+if $brief && [ -n "${OPENCODE_SESSION_ID:-}" ] && [ -x "$WS/scripts/sessions-list.sh" ]; then
+  sessions_line=$(WS_SESSIONS_TIMEOUT="${WS_SESSIONS_TIMEOUT:-2}" "$WS/scripts/sessions-list.sh" --brief --slug "$SLUG" 2>/dev/null) || sessions_line=""
+  [ -z "$sessions_line" ] || printf '%s\n' "$sessions_line"
+fi
 # Free space, from one df call over the workspace and the project checkout, silent while both keep the floor free: a
 # model pull or a suite that fills the disk otherwise shows up first as its own failure. It warns; it never stops the brief.
 disk_line=$(disk_space_report "$WS" "$PROJECT_PATH")
@@ -71,20 +84,47 @@ merged=$(git -C "$PROJECT_PATH" log "$PROJECT_BRANCH" --first-parent --merges --
 echo "last 7 days on $PROJECT_BRANCH: $merged branch merges, $direct direct commits$([ "$direct" -gt "$merged" ] && [ "$direct" -gt 3 ] && echo '  <- more direct commits than merges: is work going through builders?')"
 echo
 echo "--- worktrees and runs ---"
-if [ -d "$WT_ROOT" ] && [ -n "$(ls "$WT_ROOT" 2>/dev/null)" ]; then
-  for d in "$WT_ROOT"/*/; do
-    n=$(basename "$d"); br=$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null)
-    ahead=$(git -C "$PROJECT_PATH" rev-list --count "$PROJECT_BRANCH..$br" 2>/dev/null || echo ?)
-    dirty=$(git -C "$d" status --short 2>/dev/null | wc -l)
-    echo "  worktree $n [$br] +$ahead commits, $dirty uncommitted files"
-  done
-else echo "  no worktrees"; fi
+# The list comes from git, not from a directory listing: a stray folder under .worktrees/ (a copy of a run's replies,
+# say) is not a worktree, and reading it as one shows unfinished work that nothing can merge.
+worktree_line() { # <path> <branch>
+  local name ahead dirty
+  name=$(basename "$1")
+  ahead=$(git -C "$PROJECT_PATH" rev-list --count "$PROJECT_BRANCH..$2" 2>/dev/null || echo ?)
+  dirty=$(git -C "$1" status --short 2>/dev/null | wc -l)
+  echo "  worktree $name [$2] +$ahead commits, $dirty uncommitted files"
+}
+flush_worktree() { # the entry read so far, at its blank line or at the end of the list
+  [ -n "$wt_path" ] || return 0
+  if [ "$wt_path" != "$wt_main" ]; then worktree_line "$wt_path" "${wt_branch:-HEAD}"; wt_shown=1; fi
+  wt_path=""; wt_branch=""
+}
+# The main checkout is the first entry and gets no line of its own.
+wt_main=$(git -C "$PROJECT_PATH" rev-parse --path-format=absolute --show-toplevel 2>/dev/null)
+wt_shown=0; wt_path=""; wt_branch=""
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    'worktree '*) wt_path=${line#worktree }; wt_branch="" ;;
+    'branch refs/heads/'*) wt_branch=${line#branch refs/heads/} ;;
+    '') flush_worktree ;;
+  esac
+done < <(git -C "$PROJECT_PATH" worktree list --porcelain 2>/dev/null)
+flush_worktree
+[ "$wt_shown" -eq 1 ] || echo "  no worktrees"
+# The other live orchestrator sessions in this workspace, read read-only from the client store: without this a
+# session reads another's plan text and has to infer whose it is. Only the caller's own id is left out, and that id is
+# WS_SESSION_ID: runs/<slug>/session.id records the last session that recorded itself for this project, not the caller,
+# so a cold start run from a terminal or from a second session on the same project would hide a live session by
+# matching it. With no caller id nothing is hidden, since a spurious line is a smaller harm than a hidden one. A
+# missing or unreadable store prints nothing, and the line never changes an exit status.
+session_ids=()
+[ -n "${WS_SESSION_ID:-}" ] && session_ids+=("$WS_SESSION_ID")
+other_session_lines ${session_ids[@]+"${session_ids[@]}"} | sed 's/^/  /'
 running=0
 for pidf in "$RUNS"/*.pid; do
   [ -f "$pidf" ] || continue
   n=$(basename "$pidf" .pid)
-  # A preview's and the chain's own pid files have their own lines below.
-  case "$n" in chain|serve-*) continue ;; esac
+  # A preview's and the chain's own pid files have their own lines below; a review's and a merge's are not builders.
+  case "$n" in chain|serve-*|*.review|*.merge) continue ;; esac
   if pid_file_alive "$pidf"; then
     pid=$(cat "$pidf")
     started=$(stat -c %Y "$pidf"); el=$(( $(date +%s) - started ))
@@ -139,6 +179,9 @@ echo "--- in flight (plans/$SLUG) ---"
 found=0
 for p in "$WS/plans/$SLUG"/*.md; do
   [ -f "$p" ] || continue
+  # The archive itself and task files keep their historical blocks on purpose: archive-inflight's own defaults
+  # skip them, so counting them here warned every session about a plan it cannot archive.
+  case "$(basename "$p")" in in-flight-history.md|task-*.md) continue ;; esac
   has_inflight "$p" || continue
   echo "  ${p#"$WS/"}:"; inflight_block "$p" 12 "    "; found=1
   if [ "$(inflight_count "$p")" -gt 1 ]; then

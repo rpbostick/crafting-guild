@@ -5,6 +5,8 @@
 # to force a client.
 # Usage: doctor.sh [--project slug]. Changes nothing. Exits 1 when a required check fails.
 . "$(dirname "$0")/lib.sh"
+# A builder exports this to hide its own project's config; doctor reports on the project, so its probes read it.
+unset OPENCODE_CONFIG_PROJECT_DISABLE
 slug=""; parity=false
 while [ $# -gt 0 ]; do case "$1" in --project) slug="$2"; shift 2 ;; --parity) parity=true; shift ;; *) die "usage: doctor.sh [--project slug] [--parity]" ;; esac; done
 fails=0
@@ -160,16 +162,18 @@ elif [ "$WS_REVIEW_AGENT" = opencode ]; then
   oc_agents="${oc_agents:+$oc_agents and }WS_REVIEW_AGENT"
 fi
 [ "${WS_REVIEW_SHADOW:-}" = opencode ] && oc_agents="${oc_agents:+$oc_agents and }WS_REVIEW_SHADOW"
-if command -v opencode >/dev/null; then
-  ov=$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+ocbin=$(opencode_bin) || exit 1
+ocpath=$(command -v "$ocbin" 2>/dev/null || true)
+if [ -n "$ocpath" ]; then
+  ov=$("$ocbin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
   min_oc="${WS_MIN_OPENCODE:-}"
   if [ -n "$min_oc" ] && { [ -z "$ov" ] || ! newer_or_equal "$ov" "$min_oc"; }; then
     if [ -n "$oc_agents" ]; then
-      fail "opencode ${ov:-?} is older than $min_oc, needed by $oc_agents$auto_note (the server's json_schema output format and experimental.* plugin hooks)" "update OpenCode (npm install -g opencode-ai@latest), or set WS_AGENT/WS_REVIEW_AGENT to claude"
+      fail "opencode ${ov:-?} is older than $min_oc, needed by $oc_agents$auto_note (the server's json_schema output format and experimental.* plugin hooks; resolved: $ocpath)" "update OpenCode (npm install -g opencode-ai@latest), or set WS_AGENT/WS_REVIEW_AGENT to claude"
     else
-      warn "opencode ${ov:-?} is older than $min_oc: an OpenCode builder or reviewer would lack the server's json_schema output format and experimental.* plugin hooks" "optional: update OpenCode (npm install -g opencode-ai@latest)"
+      warn "opencode ${ov:-?} is older than $min_oc: an OpenCode builder or reviewer would lack the server's json_schema output format and experimental.* plugin hooks (resolved: $ocpath)" "optional: update OpenCode (npm install -g opencode-ai@latest)"
     fi
-  else ok "opencode ${ov:-?}"; fi
+  else ok "opencode ${ov:-?} ($ocpath)"; fi
   # A newer release is useful news, not a problem; offline or a slow registry lookup is skipped.
   if command -v npm >/dev/null && [ -n "$ov" ]; then
     latest_oc=$(timeout 5 npm view opencode-ai version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
@@ -177,12 +181,12 @@ if command -v opencode >/dev/null; then
   fi
   # 1.19.1 marks a stored credential with `●`; 2.2.7 prints a table whose row ends in `stored`
   # (`OpenCode Go  API key    stored`), so both spellings count and an empty list still fails.
-  if timeout 10 opencode auth list 2>/dev/null | grep -q -e '●' -e 'stored'; then ok "opencode has a credential"
+  if timeout 10 "$ocbin" auth list 2>/dev/null | grep -q -e '●' -e 'stored'; then ok "opencode has a credential"
   elif [ -n "$oc_agents" ]; then fail "opencode has no credential (needed by $oc_agents$auto_note)" "opencode auth login"
   else warn "opencode has no credential: OpenCode builders cannot run" "optional: opencode auth login"; fi
 elif [ -n "$oc_agents" ]; then
-  fail "opencode not found (needed by $oc_agents$auto_note)" "install OpenCode (https://opencode.ai), or stop using it for $oc_agents"
-else warn "opencode not found: only Claude builders can run$auto_note" "optional: install OpenCode"; fi
+  fail "$ocbin not found (needed by $oc_agents$auto_note)" "install OpenCode (https://opencode.ai), or stop using it for $oc_agents"
+else warn "$ocbin not found: only Claude builders can run$auto_note" "optional: install OpenCode"; fi
 # The builder shell sandbox is opt-in, so off is no failure; once on, a missing, setuid or old bwrap fails every
 # shell command, so doctor fails before a dispatch rather than letting a builder stall on its first command. The
 # wrapper's message names the floor, which lives only there.
@@ -255,7 +259,7 @@ if $parity; then
   elif printf '%s' "$cprobe" | jq -e '.subtype == "error_max_budget_usd"' >/dev/null 2>&1; then
     warn "claude: the probe stopped at its budget (\$$(printf '%s' "$cprobe" | jq -r '.total_cost_usd // "?"') spent of \$$cbudget), structured output was not tested" "raise cbudget in scripts/doctor.sh or check which model the probe ran on"
   else warn "claude: the structured-output probe failed" "run ws claude --schema <file> with a trivial prompt and read the error"; fi
-  if command -v opencode >/dev/null; then
+  if [ -n "$ocpath" ]; then
     # The server enforces a schema through its StructuredOutput tool; `opencode run` cannot. Its API is reachable
     # only with the basic-auth password, so a fresh random one is made per run and never written down. 2.x reads
     # OPENCODE_PASSWORD for the fixed `opencode` user and still accepts OPENCODE_SERVER_PASSWORD, so both are set.
@@ -273,7 +277,7 @@ if $parity; then
     fi
     # setsid makes the server a process group, so stopping the probe reaches the npx and browser it starts.
     OPENCODE_CONFIG_CONTENT="$ocprobe_cfg" \
-      setsid opencode serve --hostname 127.0.0.1 --port 0 >"$oclog" 2>&1 &
+      setsid "$ocbin" serve --hostname 127.0.0.1 --port 0 >"$oclog" 2>&1 &
     ocsrv=$!
     ocport=""
     for _ in $(seq 100); do
@@ -340,6 +344,16 @@ if $parity; then
         *) warn "opencode browser: no verdict ($ocout)" "start opencode serve and run scripts/opencode_run.py browser-probe by hand" ;;
       esac
       # A throwaway skill in a temp project, then every skill under ~/.claude/skills, read from the server's own list.
+      # Observed rows (`.ws-evidence/skill-rows.log`, `reports/opencode-245-probe.md:222`):
+      #   - a session created with `location.directory` carries that directory in its create reply;
+      #   - a 2.2.7 GET /api/skill?location[directory]=<project> sets the reply's location to that project, and its
+      #     throwaway appears there once the scan fills, alongside the user skills;
+      #   - a bare `?directory=` leaves the list at the server's cwd, so it does not scope it;
+      #   - the first list request can be [] and can carry the user's skills before the project's own appears.
+      # The list probe waits for the throwaway's id, not merely for a non-empty list.
+      # 2.4.5 lists a project's skills only once a session exists there, which the probe below creates.
+      skill_list_note="check the missing skill's SKILL.md frontmatter against opencode.ai/docs/skills"
+      skill_call_note="the skill call or its reply failed; check the skill tool's permission and the project's .opencode/skills"
       skillname=cg-parity-probe; skillmark="parity-probe-$$-$RANDOM"
       mkdir -p "$ptmp/project/.opencode/skills/$skillname"
       printf -- '---\nname: %s\ndescription: Throwaway skill from ws doctor --parity.\n---\n%s\n' "$skillname" "$skillmark" \
@@ -349,7 +363,7 @@ if $parity; then
         --user-skills "$HOME/.claude/skills" 2>&1) || true
       case "$ocout" in
         loaded:*) ok "opencode skills: $ocout" ;;
-        "not loaded:"*) warn "opencode skills: $ocout" "a user skill will not reach an OpenCode session; check its SKILL.md frontmatter against opencode.ai/docs/skills" ;;
+        "not loaded:"*) warn "opencode skills: $ocout" "$skill_list_note" ;;
         "not available:"*) warn "opencode skills: $ocout" "update OpenCode, whose server lists skills at GET /api/skill on 2.x and GET /skill on 1.x" ;;
         failed:*) warn "opencode skills: $ocout" "start opencode serve and run scripts/opencode_run.py skill-probe by hand" ;;
         *) warn "opencode skills: no verdict ($ocout)" "start opencode serve and run scripts/opencode_run.py skill-probe by hand" ;;
@@ -360,7 +374,7 @@ if $parity; then
         --directory "$ptmp/project" --name "$skillname" --marker "$skillmark" 2>&1) || true
       case "$ocout" in
         worked:*) ok "opencode skill call: $ocout" ;;
-        "not available:"*|failed:*) warn "opencode skill call: $ocout" "an OpenCode session cannot call a skill; check the skill tool's permission and the project's .opencode/skills" ;;
+        "not available:"*|failed:*) warn "opencode skill call: $ocout" "$skill_call_note" ;;
         *) warn "opencode skill call: no verdict ($ocout)" "start opencode serve and run scripts/opencode_run.py skill-call by hand" ;;
       esac
     fi

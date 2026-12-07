@@ -31,7 +31,8 @@ case "$config" in /*) ;; *) config="$PWD/$config" ;; esac
 case "$log" in /*) ;; *) log="$PWD/$log" ;; esac
 # The version goes into the result line beside the model: a capability change is then traceable to an upgrade.
 WS_RUN_MODEL="$model"
-WS_RUN_OPENCODE_VERSION=$(opencode --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+ocbin=$(opencode_bin) || exit 1
+WS_RUN_OPENCODE_VERSION=$("$ocbin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 export WS_RUN_MODEL WS_RUN_OPENCODE_VERSION="${WS_RUN_OPENCODE_VERSION:-unknown}"
 helper="$WS/scripts/opencode_run.py" schema="$WS/schema/review.json"
 t0=$(date +%s%3N)
@@ -50,8 +51,10 @@ fi
 echo "opencode-review: $zdr"
 
 # A review must not inherit the orchestrator's custom config: OpenCode merges it under the inline permissions
-# below, where its ask rules would wait on a prompt nobody answers and leave the run without a shell.
-unset OPENCODE_CONFIG
+# below, where its ask rules would wait on a prompt nobody answers and leave the run without a shell. A chat
+# session's folder, workspace and project-config disable must not follow it either, or the review reads the chat
+# path and drops the project config instead of keeping both.
+unset OPENCODE_CONFIG WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_CONFIG_PROJECT_DISABLE
 line=$(opencode_line)
 if [ "$line" = 2 ]; then
   # V2 always loads the `.opencode/` and `opencode.json` it finds from the start directory upward and has no --pure,
@@ -85,11 +88,11 @@ run() {
     # 2.x names the variant in the model reference, has no --variant and no --pure.
     local model_arg="$model"
     [ -n "$variant" ] && model_arg="$model#$variant"
-    WS_RUN_ID="$marker" setsid opencode run --standalone --format json --model "$model_arg" --title "$title" "$@" < /dev/null &
+    WS_RUN_ID="$marker" setsid "$ocbin" run --standalone --format json --model "$model_arg" --title "$title" "$@" < /dev/null &
   else
     local -a varargs=()
     [ -n "$variant" ] && varargs=(--variant "$variant")
-    WS_RUN_ID="$marker" setsid opencode run --pure --format json "${varargs[@]}" --model "$model" --title "$title" "$@" < /dev/null &
+    WS_RUN_ID="$marker" setsid "$ocbin" run --pure --format json "${varargs[@]}" --model "$model" --title "$title" "$@" < /dev/null &
   fi
   pid=$!
   python3 -I "$helper" watch "$log" "$budget" "$pid" & watcher=$!

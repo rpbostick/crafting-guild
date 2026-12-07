@@ -5,11 +5,63 @@
 set -euo pipefail
 WS="$(cd "$(dirname "$0")/.." && pwd)"
 # config.sh supplies the lock wait; the suite still sets the environment its cases need below, and config.local.sh is
-# not sourced, so a private install cannot change the cases.
+# not sourced, so a private install cannot change the cases. A builder exports OPENCODE_CONFIG_PROJECT_DISABLE=1;
+# the review cases check that a review leaves the project config enabled, so clear the builder-only switch here.
+# A chat tab exports its folder and workspace too, and a suite run from one must test the project, not the chat path.
 . "$WS/config.sh"
+# The suite's client stand-ins report 1.19.1 (the fastbin) and the floor cases assert that line, so the floor is
+# pinned here rather than read from the installed config: the suite tests the launchers, not which client is
+# installed. A case that needs another floor sets WS_MIN_OPENCODE itself.
+export WS_MIN_OPENCODE=1.19.1
+unset OPENCODE_CONFIG_PROJECT_DISABLE WS_CHAT_DIR WS_CHAT_WORKSPACE OPENCODE_SESSION_ID WS_TAB_PID WS_TAB_SLUG WS_OPENCODE_BIN
+# The focused --chat-env case starts a suite with those variables set; this line is the case that fails if the unset
+# above loses either of them.
+[ -z "${WS_CHAT_DIR:-}${WS_CHAT_WORKSPACE:-}" ] \
+  && echo "the suite's own environment carries no chat session folder or workspace ok" \
+  || { echo "the suite's own environment still carries a chat session folder or workspace FAILED"; exit 1; }
+# A builder exports WS_OPENCODE_BIN so the client it names is used; the suite's cases resolve their own stand-ins from
+# PATH, and one started with the variable set would otherwise run the real client instead. Clear it here and fail
+# loud if a future edit loses the unset: the focused --suite-env-self case starts a suite with it set.
+[ -z "${WS_OPENCODE_BIN:-}" ] \
+  && echo "the suite's own environment carries no WS_OPENCODE_BIN ok" \
+  || { echo "the suite's own environment still carries WS_OPENCODE_BIN FAILED"; exit 1; }
+# Run only the doctor --parity cases, so a change there is checked without the whole suite. The cases are read from this
+# script's own definition of doctor_parity_cases, so the focused run and the suite run the same code.
+if [ "${1:-}" = --doctor-parity ]; then
+  T=$(mktemp -d)
+  slug=$(basename "$T" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
+  trap 'rm -rf "$T"' EXIT
+  dp_start=$(grep -n '^doctor_parity_cases() {' "$WS/scripts/selftest.sh" | cut -d: -f1)
+  dp_end=$(grep -n '^par_start doctor-parity doctor_parity_cases' "$WS/scripts/selftest.sh" | cut -d: -f1)
+  eval "$(sed -n "${dp_start},$((dp_end - 1))p" "$WS/scripts/selftest.sh")"
+  doctor_parity_cases
+  exit 0
+fi
+# Stop after the suite's own environment checks, so a focused case can start it with a selector set.
+if [ "${1:-}" = --suite-env-self ]; then exit 0; fi
+# Run only the suite-environment check: a child suite started with a selector set must clear it at the top.
+if [ "${1:-}" = --env-self-check ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  x=0; out=$(WS_OPENCODE_BIN="$d/opencode" bash "$WS/scripts/selftest.sh" --suite-env-self 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qx "the suite's own environment carries no WS_OPENCODE_BIN ok" <<< "$out"; } \
+    && echo "a suite started with WS_OPENCODE_BIN clears it at the top ok" \
+    || { echo "suite WS_OPENCODE_BIN clear FAILED (exit $x): $out"; exit 1; }
+  exit 0
+fi
 # EPOCHREALTIME carries the locale's decimal separator (a comma in de_DE); strip either before arithmetic.
 ws_micros() { printf '%s' "${1//[.,]/}"; }
 [ "$(ws_micros '1234,567890')" = 1234567890 ] || { echo "ws_micros FAILED: a comma decimal separator is not stripped"; exit 1; }
+# Poll a check of a produced artifact until it holds: 200 * 50 ms = 10 s. A producer the call starts may still be
+# writing when the call returns, and a read then sees an empty or partial file. The caller asserts the same values
+# once this returns; a timeout leaves them to report the failure with the producer's output.
+wait_for() { # <command...>
+  local n=0
+  until "$@"; do
+    n=$((n + 1))
+    [ "$n" -lt 200 ] || return 1
+    sleep 0.05
+  done
+}
 # One selftest at a time across the main checkout and every worktree. The lock lives in the main checkout's runs/,
 # found from the common git dir, so a worktree run and a main run contend. A second run waits up to
 # WS_SELFTEST_LOCK_WAIT seconds and then exits 3, a refusal rather than a test failure. The lock is released when the
@@ -97,6 +149,143 @@ selftest_lock_cases() { # <scratch>
       echo "the selftest lock from a worktree is the main checkout's runs/.selftest.lock ok"
     else echo "selftest lock path FAILED (exit $x): got '$out', expected '$lexp'"; rc=1; fi
   else echo "selftest lock path FAILED: could not build the worktree scratch"; rc=1; fi
+  return "$rc"
+}
+# The merge's suite-lock and undo cases: the refusal test reads the suite's refusal line only at exit 3; undo_merge
+# resets a merge commit origin does not have and refuses one it has; and a held suite lock makes the merge wait,
+# retry, and end with its own exit 3 instead of "tests failed". The refusal and undo cases read the functions from
+# merge.sh, so they run the code the merge runs. <root> is the workspace; <scratch> is a fresh directory the caller
+# removes. Prints one line per case and returns 1 when any fails.
+merge_lock_cases() { # <root> <scratch>
+  local root="$1" t="$2" sr_fn um_fn rc=0
+  local repo origin base merge1 merge2 short2 out x holder n attempts wroot wslug wpre wtip
+  local lock="$t/runs/.selftest.lock" counter="$t/suite-attempts"
+  mkdir -p "$t/runs" "$root/projects"
+  sr_fn=$(sed -n '/^suite_refused()/,/^}/p' "$root/scripts/merge.sh")
+  um_fn=$(sed -n '/^undo_merge()/,/^}/p' "$root/scripts/merge.sh")
+  # Only exit 3 with the suite's own refusal line is a refusal.
+  printf 'another selftest is running (lock %s); not starting\n' "$lock" > "$t/refused.log"
+  printf 'FAIL one test\n' > "$t/failed.log"
+  printf 'another selftest is running; not starting\n' > "$t/other.log"
+  x=0; out=$(bash -c "$sr_fn"'
+    suite_refused "$1" "$2" && echo yes || echo no' _ 3 "$t/refused.log" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$out" = yes ]; } \
+    && echo "suite_refused accepts exit 3 with the suite lock refusal line ok" \
+    || { echo "suite_refused refusal FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(bash -c "$sr_fn"'
+    suite_refused "$1" "$2" && echo yes || echo no' _ 1 "$t/failed.log" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$out" = no ]; } \
+    && echo "suite_refused rejects a failed test at exit 1 ok" \
+    || { echo "suite_refused test failure FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(bash -c "$sr_fn"'
+    suite_refused "$1" "$2" && echo yes || echo no' _ 3 "$t/other.log" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$out" = no ]; } \
+    && echo "suite_refused rejects exit 3 without the refusal line ok" \
+    || { echo "suite_refused other text FAILED (exit $x): $out"; rc=1; }
+  # undo_merge: a merge commit origin does not have is reset; the same after a push is left in place and named.
+  repo="$t/undo-repo"; origin="$t/origin.git"
+  git init -q --bare "$origin"
+  git init -q -b main "$repo"
+  printf 'base\n' > "$repo/a.txt"
+  git -C "$repo" add a.txt
+  git -C "$repo" -c user.name=t -c user.email=t@t commit -qm base
+  git -C "$repo" remote add origin "$origin"
+  git -C "$repo" push -q origin main
+  git -C "$repo" branch -q --set-upstream-to=origin/main main
+  base=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" checkout -q -b feature1 main
+  printf 'one\n' > "$repo/one.txt"; git -C "$repo" add one.txt
+  git -C "$repo" -c user.name=t -c user.email=t@t commit -qm one
+  git -C "$repo" checkout -q main
+  git -C "$repo" -c user.name=t -c user.email=t@t merge -q --no-ff feature1 -m 'merge one'
+  merge1=$(git -C "$repo" rev-parse HEAD)
+  x=0; out=$(PROJECT_PATH="$repo" PROJECT_BRANCH=main bash -c "$um_fn"'
+    undo_merge' 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$merge1" != "$base" ] && [ "$(git -C "$repo" rev-parse HEAD)" = "$base" ]; } \
+    && echo "undo_merge resets a merge commit that origin does not have ok" \
+    || { echo "undo_merge local reset FAILED (exit $x): $out"; rc=1; }
+  git -C "$repo" checkout -q -b feature2 main
+  printf 'two\n' > "$repo/two.txt"; git -C "$repo" add two.txt
+  git -C "$repo" -c user.name=t -c user.email=t@t commit -qm two
+  git -C "$repo" checkout -q main
+  git -C "$repo" -c user.name=t -c user.email=t@t merge -q --no-ff feature2 -m 'merge two'
+  merge2=$(git -C "$repo" rev-parse HEAD)
+  git -C "$repo" push -q origin main
+  short2=$(git -C "$repo" rev-parse --short "$merge2")
+  x=0; out=$(PROJECT_PATH="$repo" PROJECT_BRANCH=main bash -c "$um_fn"'
+    undo_merge' 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$(git -C "$repo" rev-parse HEAD)" = "$merge2" ] \
+    && grep -qF "$short2" <<< "$out" && grep -qF 'pushed' <<< "$out" \
+    && grep -qF 'nothing was undone' <<< "$out"; } \
+    && echo "undo_merge refuses a merge commit origin already has and names it ok" \
+    || { echo "undo_merge pushed reset FAILED (exit $x): $out"; rc=1; }
+  # A held suite lock: the stand-in suite contends on runs/.selftest.lock, answers the suite's refusal once its wait
+  # runs out, and the merge waits, retries and exits 3. The branch and its worktree are left in place for the same
+  # merge to run again. `immediate` refuses at once; `env` waits the WS_SELFTEST_LOCK_WAIT the merge passes it, which
+  # is what shows a retry refusing before its own timeout kills it. <suffix> names the project, <label> the check.
+  held_lock_case() { # <suffix> <mode> <lock wait env> <timeout> <retry> <label>
+    local suffix="$1" mode="$2" lockenv="$3" limit="$4" retry="$5" label="$6"
+    local hroot="$t/wait-repo-$suffix" hlock="$t/runs-$suffix/.selftest.lock" hcounter="$t/suite-attempts-$suffix"
+    local hheld="$t/lock-held-$suffix" hslug wpre wtip holder n attempts x out
+    hslug="mergelock-$suffix-$(basename "$t" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')"
+    mkdir -p "$t/runs-$suffix"
+    git init -q -b main "$hroot"
+    printf 'base\n' > "$hroot/a.txt"; git -C "$hroot" add a.txt
+    git -C "$hroot" -c user.name=t -c user.email=t@t commit -qm base
+    mkdir -p "$hroot/scripts"
+    cat > "$hroot/scripts/suite.sh" <<'SUITE'
+#!/usr/bin/env bash
+lock="$1" counter="$2" mode="$3"
+printf 'attempt\n' >> "$counter"
+mkdir -p "$(dirname "$lock")"
+exec 9>>"$lock"
+case "$mode" in
+  immediate) wait=0 ;;
+  env) wait="${WS_SELFTEST_LOCK_WAIT:-900}" ;;
+esac
+if ! flock -w "$wait" 9; then
+  echo "another selftest is running (lock $lock); not starting"
+  exit 3
+fi
+exit 0
+SUITE
+    printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="bash scripts/suite.sh %s %s %s"\n' \
+      "$hroot" "$hlock" "$hcounter" "$mode" > "$root/projects/$hslug.conf"
+    git -C "$hroot" checkout -q -b agent/lockwait main
+    printf 'b\n' > "$hroot/b.txt"; git -C "$hroot" add b.txt
+    git -C "$hroot" -c user.name=t -c user.email=t@t commit -qm b
+    wtip=$(git -C "$hroot" rev-parse HEAD); git -C "$hroot" checkout -q main
+    wpre=$(git -C "$hroot" rev-parse HEAD)
+    mkdir -p "$hroot/.worktrees"
+    git -C "$hroot" worktree add -q "$hroot/.worktrees/lockwait" agent/lockwait
+    ( flock 9; : > "$hheld"; sleep 20 ) 9>>"$hlock" &
+    holder=$!
+    n=0
+    while [ ! -e "$hheld" ] && [ "$n" -lt 200 ]; do n=$((n + 1)); sleep 0.01; done
+    if [ -e "$hheld" ]; then
+      x=0; out=$(WS_MERGE_TEST_TIMEOUT="$limit" WS_MERGE_LOCK_RETRY_S="$retry" WS_SELFTEST_LOCK_WAIT="$lockenv" timeout 30 \
+        bash "$root/scripts/merge.sh" --project "$hslug" --no-review "selftest merge" lockwait "$wtip" 2>&1) || x=$?
+    else x=9; out="the suite lock holder did not start"; fi
+    kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true
+    attempts=$(wc -l < "$hcounter" 2>/dev/null || echo 0)
+    { [ "$x" = 3 ] && grep -qF 'another suite holds the selftest lock; waiting' <<< "$out" \
+      && grep -qF 'another suite held the selftest lock' <<< "$out" \
+      && grep -qF 'nothing merged, branch and worktree left in place' <<< "$out" \
+      && ! grep -qF 'tests failed' <<< "$out" && ! grep -qF 'timed out' <<< "$out" \
+      && [ "${attempts:-0}" -ge 2 ] \
+      && [ "$(git -C "$hroot" rev-parse HEAD)" = "$wpre" ] \
+      && git -C "$hroot" show-ref --quiet refs/heads/agent/lockwait \
+      && [ -d "$hroot/.worktrees/lockwait" ] \
+      && [ ! -e "$root/runs/$hslug/merge.unfinished" ]; } \
+      && echo "$label ok" \
+      || { echo "$label FAILED (exit $x, attempts ${attempts:-0}): $out"; rc=1; }
+    rm -f "$root/projects/$hslug.conf"
+    rm -rf "$root/runs/$hslug" "$root/plans/$hslug" "$root/runs/evidence/$hslug"
+  }
+  held_lock_case immediate immediate 0 3 1 \
+    "a held suite lock makes merge wait, retry and exit 3 without a test failure"
+  held_lock_case waits env 4 6 1 \
+    "a suite that waits for its lock refuses before the retry's timeout and exits 3"
   return "$rc"
 }
 # The automatic reviewer falls back to claude when neither client is installed, whatever the changed files. <lib.sh>
@@ -288,7 +477,8 @@ usage_limit_probe \"\$@\"" _ "$@"
 # (--claude-cap-before).
 claude_cap_cases() { # <root> <slug> <scratch>
   local root="$1" slug="$2" t="$3" ws="$1/bin/ws" lfile="$1/runs/$2/claude-jobs.tsv" rc=0
-  local today yday before after row rows x out err cc="$3/bin/claude"
+  local wsdir="$1/runs/workspace" wsfile="$1/runs/workspace/claude-jobs.tsv" wsbackup=""
+  local today yday before after row rows x out err cc="$3/bin/claude" rows_before cap scratch_spent workspace_spent gone_spent
   local sum_before sum_after files_before files_after
   mkdir -p "$3/bin" "$1/runs/$2"
   today=$(if [ -n "${WS_TZ:-}" ]; then TZ="$WS_TZ" date +%F; else date +%F; fi)
@@ -319,6 +509,48 @@ CAPCC
     && awk -v a="$after" -v b="$before" 'BEGIN { exit !(a - b > 0.0122 && a - b < 0.0124) }'; then
     echo "ws claude records a job's cost and --spent reports it ok"
   else echo "ws claude ledger FAILED: before=$before after=$after row=$row"; rc=1; fi
+  # A suite's scratch workspace is the only litter the reader drops: its directory is named runs/tmp-*, the same
+  # naming the cases below use for a throwaway ledger.
+  mkdir -p "$root/runs/tmp-suite-$$"
+  printf '%s\ttmp-suite-%s\tlitter\tjob\t3.0000\tok\n' "$today" "$$" >> "$root/runs/tmp-suite-$$/claude-jobs.tsv"
+  scratch_spent=$(spent)
+  if [ "$scratch_spent" = "$after" ]; then
+    echo "a scratch suite's Claude ledger does not change today's spend ok"
+  else echo "ws claude scratch ledger FAILED: after=$after scratch=$scratch_spent"; rc=1; fi
+  # The cap reads the same total, with room for this job only: if the 3.0 scratch row counted, the budget would pass
+  # the cap and the job would be refused. It is allowed, so the scratch row was not part of the cap's spend.
+  cap=$(awk -v s="$after" 'BEGIN { printf "%.4f", s + 0.2 }')
+  rows_before=$(wc -l < "$lfile")
+  rm -f "$3/called"
+  x=0; out=$(WS_CLAUDE_DAY_CAP="$cap" "$ws" --project "$slug" claude --budget 0.1 "$3/prompt.txt" 2>&1) || x=$?
+  if [ "$x" = 0 ] && [ -e "$3/called" ] && [ "$(wc -l < "$lfile")" = "$((rows_before + 1))" ]; then
+    echo "a scratch suite's Claude ledger does not count toward the cap ok"
+  else echo "ws claude scratch cap FAILED (exit $x): after=$after scratch=$scratch_spent out=$out"; rc=1; fi
+  sed -i '$d' "$lfile"
+  rm -rf "$root/runs/tmp-suite-$$"
+  # A ws claude job with no selected project records under runs/workspace. It is real spend even though no
+  # projects/workspace.conf exists, so --spent and the cap both count it. An existing ledger is restored after the
+  # case: the suite runs in a real workspace, where that file can hold a real job.
+  if [ -e "$wsfile" ]; then wsbackup="$3/workspace-ledger.bak"; cp "$wsfile" "$wsbackup"; fi
+  mkdir -p "$wsdir"
+  printf '%s\tworkspace\tworkspace-job\tjob\t1.0000\tok\n' "$today" >> "$wsfile"
+  workspace_spent=$(spent)
+  cap=$(awk -v s="$after" 'BEGIN { printf "%.4f", s + 0.2 }')
+  rm -f "$3/called"
+  x=0; out=$(WS_CLAUDE_DAY_CAP="$cap" "$ws" --project "$slug" claude --budget 0.1 "$3/prompt.txt" 2>&1) || x=$?
+  if awk -v a="$workspace_spent" -v b="$after" 'BEGIN { exit !(a - b > 0.9999 && a - b < 1.0001) }' \
+    && [ "$x" = 1 ] && [ ! -e "$3/called" ] && grep -q 'day cap' <<< "$out"; then
+    echo "a workspace Claude ledger row with no project conf counts in today's spend and the cap ok"
+  else echo "ws claude workspace ledger FAILED (exit $x): after=$after workspace=$workspace_spent out=$out"; rc=1; fi
+  if [ -n "$wsbackup" ]; then cp "$wsbackup" "$wsfile"; else rm -f "$wsfile"; rmdir "$wsdir" 2>/dev/null || true; fi
+  # A project whose conf has gone or been renamed still made its spend; only the scratch naming is litter.
+  rm -rf "$root/runs/gone-proj-$$"; mkdir -p "$root/runs/gone-proj-$$"
+  printf '%s\tgone-proj\tgone-job\tjob\t2.0000\tok\n' "$today" >> "$root/runs/gone-proj-$$/claude-jobs.tsv"
+  gone_spent=$(spent)
+  rm -rf "$root/runs/gone-proj-$$"
+  if awk -v a="$gone_spent" -v b="$after" 'BEGIN { exit !(a - b > 1.9999 && a - b < 2.0001) }'; then
+    echo "a Claude ledger whose project conf is gone still counts ok"
+  else echo "ws claude gone-conf ledger FAILED: after=$after gone=$gone_spent"; rc=1; fi
   rm -f "$3/called"
   x=0; out=$(WS_CLAUDE_DAY_CAP=0.05 "$ws" --project "$slug" claude --budget 1 "$3/prompt.txt" 2>&1) || x=$?
   if [ "$x" = 1 ] && [ ! -e "$3/called" ] && [ "$(grep -c '' <<< "$out")" = 1 ] \
@@ -440,6 +672,71 @@ STUB
     && echo "a stale usage-limit result resumes a chain step at once ok" \
     || { echo "chain stale usage limit FAILED (exit $x): $out"; tail -20 "$cw/runs/demo/chain.log" 2>/dev/null; rc=1; }
   kill "$lspid" 2>/dev/null || true
+  rm -rf "$work"
+  return "$rc"
+}
+# A step's merge may land as agent/<name> or agent/<name>-fix-<n>: the fix branch's merge marks the original step
+# merged, an unrelated suffix does not, and a merge older than the task file still dispatches. <tool-root> holds
+# scripts/, bin/, config.sh and the files a scratch run needs, so a pre-change copy can be shown failing.
+chain_fix_merge_cases() { # <tool-root>
+  local root="$1" work cw project out x rc=0 now old
+  work=$(mktemp -d); cw="$work/ws"; project="$work/project"
+  mkdir -p "$cw/projects" "$cw/plans/demo" "$cw/runs/demo" "$cw/bin"
+  cp -a "$root/scripts" "$cw/scripts"
+  cp -a "$root/bin/." "$cw/bin/"
+  cp -a "$root/lessons" "$cw/lessons"
+  cp "$root/config.sh" "$cw/config.sh"
+  cp "$root/VERSION" "$cw/VERSION"
+  cp "$root/checklist.md" "$cw/checklist.md"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$cw/scripts/doctor.sh"
+  mkdir -p "$project"; git -C "$project" init -q -b main
+  echo a > "$project/a.txt"; git -C "$project" add a.txt
+  git -C "$project" -c user.name=t -c user.email=t@t commit -qm init
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$project" > "$cw/projects/demo.conf"
+  # The only model path is dispatch, and this stand-in records the call and fails before any run starts.
+  cat > "$cw/bin/ws" <<STUB
+#!/usr/bin/env bash
+cmd=""; while [ \$# -gt 0 ]; do case "\$1" in --project) shift 2 ;; *) cmd="\$1"; break ;; esac; done
+shift
+case "\$cmd" in
+  dispatch) printf '%s\n' "\$*" >> "$cw/dispatched"; exit 1 ;;
+esac
+exit 0
+STUB
+  chmod +x "$cw/bin/ws"
+  chain_case() { # <label> <merge-subject> <merge-date> <task-date> <skip|dispatch>
+    local label="$1" merge_subject="$2" merge_date="$3" task_date="$4" want="$5"
+    local task="$cw/plans/demo/$label.md"
+    git -C "$project" checkout -q -b "side-$label" main
+    echo "$label" > "$project/$label.txt"; git -C "$project" add "$label.txt"
+    git -C "$project" -c user.name=t -c user.email=t@t commit -qm "side $label"
+    git -C "$project" checkout -q main
+    GIT_COMMITTER_DATE="$merge_date" GIT_AUTHOR_DATE="$merge_date" \
+      git -C "$project" -c user.name=t -c user.email=t@t merge -q --no-ff -m "$merge_subject" "side-$label"
+    printf '# %s\n\n## Done when\n- done\n' "$label" > "$task"; touch -d "$task_date" "$task"
+    printf '%s %s\n' "$label" "$task" > "$work/$label.queue"
+    rm -f "$cw/dispatched" "$cw/runs/demo/chain.log" "$cw/runs/demo/chain.status" "$cw/runs/demo/chain.pid"
+    x=0
+    out=$(WS_WAKE_UNIT_DIR="$work/wake-units" timeout 60 bash "$cw/scripts/chain.sh" --project demo "$work/$label.queue" 2>&1) || x=$?
+    if [ "$want" = skip ]; then
+      if [ "$x" = 0 ] && grep -q "$label: already merged, skipping" "$cw/runs/demo/chain.log" && [ ! -e "$cw/dispatched" ]; then
+        echo "chain skips a step merged through [$merge_subject] ok"
+      else
+        echo "chain fix-branch skip FAILED ($label, exit $x): $out"; tail -20 "$cw/runs/demo/chain.log" 2>/dev/null; rc=1
+      fi
+    elif ! grep -q "$label: already merged, skipping" "$cw/runs/demo/chain.log" \
+      && [ -e "$cw/dispatched" ] && grep -q "STOP at $label: dispatch failed" "$cw/runs/demo/chain.log"; then
+      echo "chain dispatches a step merged through [$merge_subject] ok"
+    else
+      echo "chain fix-branch dispatch FAILED ($label, exit $x): $out"; tail -20 "$cw/runs/demo/chain.log" 2>/dev/null; rc=1
+    fi
+  }
+  now=$(date '+%Y-%m-%d %H:%M:%S %z'); old='2020-01-01 00:00:00 +0000'
+  chain_case same 'Merge agent/same: the landed step' "$now" "$old" skip
+  chain_case fix-1 'Merge agent/fix-1-fix-1: the landed fix' "$now" "$old" skip
+  chain_case fix-12 'Merge agent/fix-12-fix-12: the landed fix' "$now" "$old" skip
+  chain_case other 'Merge agent/other-other: not a fix merge' "$now" "$old" dispatch
+  chain_case mtime 'Merge agent/mtime-fix-1: the landed fix' "$old" "$now" dispatch
   rm -rf "$work"
   return "$rc"
 }
@@ -757,7 +1054,7 @@ review_doc_cases() { # <root>
     return 1
   fi
   mkdir -p "$ws/scripts" "$ws/projects" "$ws/plans/demo" "$ws/runs/demo" "$ws/schema" "$docs"
-  cp "$root/scripts/lib.sh" "$root/scripts/review-doc.sh" "$root/scripts/opencode_run.py" "$root/scripts/review_match.py" "$root/scripts/xlsx_dump.py" "$root/scripts/lessons-check.py" "$ws/scripts/"
+  cp "$root/scripts/lib.sh" "$root/scripts/review-doc.sh" "$root/scripts/opencode_run.py" "$root/scripts/review_match.py" "$root/scripts/xlsx_dump.py" "$root/scripts/lessons-check.py" "$root/scripts/run_cost.py" "$root/scripts/allowance.py" "$root/scripts/transcript.py" "$ws/scripts/"
   cp "$root/config.sh" "$ws/config.sh"
   cp "$root/schema/review.json" "$ws/schema/review.json"
   chmod +x "$ws/scripts/review-doc.sh"
@@ -790,6 +1087,11 @@ case "$prompt" in
   *'@@denominator@@'*) verdict=fix-first; rule=2; why="@@denominator@@ the rate names no denominator" ;;
   *'@@arithmetic@@'*) verdict=fix-first; rule=3; why="@@arithmetic@@ the workbook row does not recompute" ;;
   *'@@prose@@'*) verdict=fix-first; rule=4; why="@@prose@@ the figure is not in the claim table" ;;
+  # A pass the client stored no cost for: its token classes are what the review prices, so the union is an estimate.
+  *'@@estimates@@'*)
+    printf '{"type":"step_finish","sessionID":"ses_doc","part":{"tokens":{"input":1000000,"output":1000000,"reasoning":1000000,"cache":{"read":1000000,"write":1000000}}}}\n'
+    printf '{"type":"result","agent":"opencode","model":"test/priced","structured_output":{"verdict":"merge","summary":"stand-in priced","blocking":[],"suggestions":[]},"result":"stand-in priced"}\n'
+    exit 0 ;;
 esac
 # The arithmetic case is answered only when the prompt carries the workbook's path, its digest and its dumped rows.
 case "$prompt" in
@@ -915,6 +1217,17 @@ XLSX
   if [ "$x" = 0 ] && [ -n "$rec" ] && [ "$(jq -r '.passes' "$rec")" = 2 ] && [ "$(jq -r '.total_cost_usd' "$rec")" = 0.02 ]; then
     echo "review-doc --passes 2 unions both passes into one record ok"
   else echo "review-doc passes FAILED (exit $x, record ${rec:-none}): $out"; fails=$((fails + 1)); fi
+  # A two-pass review whose passes carry no stored cost is priced from their token classes: the summed total is still
+  # an estimate, so the record and the markdown keep the ~ a one-pass estimate prints.
+  printf '# Estimate two\n\n@@estimates@@\n' > "$docs/estimate-two.md"
+  x=0; out=$(env WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES='test/priced=1,1,1,1,1' \
+    "$ws/scripts/review-doc.sh" --project demo --passes 2 "$docs/estimate-two.md" 2>&1) || x=$?
+  rec=$(ls "$ws"/runs/demo/estimate-two-*.review-doc.json 2>/dev/null | head -1)
+  if [ "$x" = 0 ] && [ -n "$rec" ] && [ "$(jq -r '.passes' "$rec")" = 2 ] \
+    && [ "$(jq -r '.total_cost_usd == 10' "$rec")" = true ] && [ "$(jq -r '.cost_estimated' "$rec")" = true ] \
+    && grep -q '^cost=~\$10\.0  doc_sha256=' <<< "$out"; then
+    echo "review-doc --passes 2 marks a token-priced estimate with ~ ok"
+  else echo "review-doc estimate FAILED (exit $x, record ${rec:-none}): $out"; fails=$((fails + 1)); fi
   # The prompt carries the four checks, the document and its digest, and the paths and index the reviewer checks
   # against; --print-prompt starts no reviewer.
   x=0; out=$(rdoc --print-prompt --sources "$docs/sources.tsv" --workbook "$docs/workbook.xlsx" "$docs/print-only.md" 2>&1) || x=$?
@@ -996,6 +1309,43 @@ STUB
     echo "review-doc digest-read failure exits 2 as a tool failure ok"
   else echo "review-doc digest-read failure FAILED (exit $x): $out"; fails=$((fails + 1)); fi
   rm -rf "$work"
+  [ "$fails" = 0 ]
+}
+
+# Cold start lists worktrees from `git worktree list --porcelain`, not from a directory listing: a stray folder under
+# .worktrees/ is not a worktree, however much it looks like one. The fixture is a repository of its own, so no case
+# touches this workspace's real .worktrees/. <root> holds scripts/ and projects/, so a before-copy of cold-start.sh can
+# be shown failing on the same cases. Prints one line per case and returns 1 when any fails.
+cold_start_worktree_cases() { # <root> <scratch>
+  local root="$1" work="$2" proj="$2/proj" slugx out fails=0
+  slugx="cswt-$(basename "$work" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/-*$//')"
+  mkdir -p "$proj" "$root/projects" "$root/runs"
+  if git -C "$proj" init -q -b main \
+    && printf 'hi\n' > "$proj/a.txt" \
+    && git -C "$proj" add a.txt \
+    && git -C "$proj" -c user.name=t -c user.email=t@t commit -qm init; then :; else
+    echo "cold start worktrees FAILED: could not build the fixture repository"; return 1
+  fi
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$proj" > "$root/projects/$slugx.conf"
+  # A stray directory that a directory listing read as a worktree: it holds a run's replies and no .git at all.
+  mkdir -p "$proj/.worktrees/ghost/runs/x"
+  printf 'a reply\n' > "$proj/.worktrees/ghost/runs/x/replies.md"
+  out=$("$root/scripts/cold-start.sh" "$slugx" 2>&1)
+  if grep -qx '  no worktrees' <<< "$out" && ! grep -q 'worktree ghost' <<< "$out"; then
+    echo "cold start ignores a stray directory under .worktrees/ ok"
+  else echo "cold start stray worktree directory FAILED:"; grep -i worktree <<< "$out"; fails=$((fails + 1)); fi
+  # A registered worktree keeps the line's format, and one untracked file in it is one uncommitted file.
+  if git -C "$proj" worktree add -q -b agent/one "$proj/.worktrees/one" main; then
+    printf 'scratch\n' > "$proj/.worktrees/one/scratch.txt"
+    out=$("$root/scripts/cold-start.sh" "$slugx" 2>&1)
+    if grep -qx '  worktree one \[agent/one\] +0 commits, 1 uncommitted files' <<< "$out" \
+      && ! grep -q 'worktree ghost' <<< "$out"; then
+      echo "cold start lists a registered worktree with its uncommitted count ok"
+    else echo "cold start registered worktree FAILED:"; grep -i worktree <<< "$out"; fails=$((fails + 1)); fi
+  else
+    echo "cold start registered worktree FAILED: could not add the fixture worktree"; fails=$((fails + 1))
+  fi
+  rm -f "$root/projects/$slugx.conf"; rm -rf "$root/runs/$slugx" "$root/plans/$slugx"
   [ "$fails" = 0 ]
 }
 
@@ -1830,6 +2180,196 @@ PINREVIEW
   rm -rf "$work"
   [ "$rc" = 0 ]
 }
+# Session hygiene: the other-session helper lists only sessions updated inside the window, other than the ids given,
+# maps an id to its project through runs/<slug>/session.id, reads the 2.x session_v2 table and the legacy session
+# table, and prints nothing for a missing or unreadable store. `ws <slug>` records the selection unless WS_PROJECT
+# pins the session elsewhere, in which case it still launches the requested project, names the override and leaves
+# state/current alone; --force-current moves it, and the write is atomic under a lock. <root> holds bin/ws,
+# scripts/lib.sh, scripts/sessions.py and config.sh; <scratch> is a fresh directory. Prints one line per case and
+# returns 1 when any fails, so the -before run reports each case instead of stopping at the first.
+session_hygiene_cases() { # <root> <scratch>
+  local root="$1" work="$2" ws stub db legacy only now out err x val lines rc=0
+  ws="$work/ws"; stub="$work/bin"
+  mkdir -p "$ws/bin" "$ws/scripts" "$ws/projects" "$ws/state" "$ws/runs" "$ws/runs/otherproj" "$work/proj" "$stub"
+  cp "$root/bin/ws" "$ws/bin/ws"
+  cp "$root/scripts/lib.sh" "$ws/scripts/lib.sh"
+  cp "$root/config.sh" "$ws/config.sh"
+  if [ -f "$root/scripts/sessions.py" ]; then cp "$root/scripts/sessions.py" "$ws/scripts/sessions.py"; fi
+  git -C "$work/proj" init -q -b main
+  for a in a b; do
+    printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$work/proj" > "$ws/projects/$a.conf"
+  done
+  # A stand-in client records the project the launcher pinned for it and exits 0, so "b acted on" is observable
+  # and the selection cases do not need a real Claude install.
+  cat > "$stub/claude" <<'STUBCLAUDE'
+#!/usr/bin/env bash
+printf '%s\n' "${WS_PROJECT:-}" > "$STUB_CLAUDE_LOG"
+STUBCLAUDE
+  chmod +x "$stub/claude"
+  # Pinned to a, selecting b: the launcher pins b for the session it starts, names the pin and the override, exits 0,
+  # and leaves state/current at a.
+  printf 'a\n' > "$ws/state/current"
+  x=0; WS_PROJECT=a PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched" "$ws/bin/ws" b >/dev/null 2>"$work/err" || x=$?
+  err=$(< "$work/err")
+  if [ "$x" = 0 ] && [ "$(cat "$ws/state/current")" = a ] && [ "$(cat "$work/launched")" = b ] \
+    && grep -q 'pinned to a' <<< "$err" && grep -q -- '--force-current b' <<< "$err"; then
+    echo "ws <b> in a session pinned to a launches b and leaves state/current at a ok"
+  else echo "pinned ws selection FAILED (exit $x): current=[$(cat "$ws/state/current")] launched=[$(cat "$work/launched" 2>/dev/null)] err=[$err]"; rc=1; fi
+  # --force-current moves it, and prints no pin line.
+  printf 'a\n' > "$ws/state/current"
+  x=0; WS_PROJECT=a PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched" "$ws/bin/ws" --force-current b >/dev/null 2>"$work/err" || x=$?
+  err=$(< "$work/err")
+  if [ "$x" = 0 ] && [ "$(cat "$ws/state/current")" = b ] && [ "$(cat "$work/launched")" = b ] && [ -z "$err" ]; then
+    echo "ws --force-current b moves state/current from a to b ok"
+  else echo "--force-current FAILED (exit $x): current=[$(cat "$ws/state/current")] err=[$err]"; rc=1; fi
+  # A pinned session selecting its own project prints nothing and records it.
+  printf 'b\n' > "$ws/state/current"
+  x=0; WS_PROJECT=a PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched" "$ws/bin/ws" a >/dev/null 2>"$work/err" || x=$?
+  err=$(< "$work/err")
+  if [ "$x" = 0 ] && [ "$(cat "$ws/state/current")" = a ] && [ -z "$err" ]; then
+    echo "a pinned session selecting its own project prints nothing ok"
+  else echo "pinned same-project selection FAILED (exit $x): current=[$(cat "$ws/state/current")] err=[$err]"; rc=1; fi
+  # An unpinned selection still moves state/current, with no line.
+  printf 'a\n' > "$ws/state/current"
+  x=0; env -u WS_PROJECT PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched" \
+    "$ws/bin/ws" b >/dev/null 2>"$work/err" || x=$?
+  err=$(< "$work/err")
+  if [ "$x" = 0 ] && [ "$(cat "$ws/state/current")" = b ] && [ -z "$err" ]; then
+    echo "an unpinned ws selection still moves state/current ok"
+  else echo "unpinned selection FAILED (exit $x): current=[$(cat "$ws/state/current")] err=[$err]"; rc=1; fi
+  # Two concurrent unpinned selections leave one complete slug, never an empty or mixed file.
+  printf 'a\n' > "$ws/state/current"
+  env -u WS_PROJECT PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched-a" "$ws/bin/ws" a >/dev/null 2>&1 &
+  local pa=$!
+  env -u WS_PROJECT PATH="$stub:$PATH" STUB_CLAUDE_LOG="$work/launched-b" "$ws/bin/ws" b >/dev/null 2>&1 &
+  local pb=$!
+  wait "$pa"; wait "$pb"
+  val=$(cat "$ws/state/current")
+  if [ "$val" = a ] || [ "$val" = b ]; then
+    echo "two concurrent selections leave one complete state/current value ok"
+  else echo "concurrent selection FAILED: current=[$val]"; rc=1; fi
+  # The other-session helper: a 2.x store with this session, one other 4 minutes old and one stale, mapped to a
+  # project by runs/<slug>/session.id.
+  now=$(date +%s)
+  db="$work/sessions-v2.db"
+  python3 -I - "$now" "$db" <<'PY'
+import sqlite3, sys
+now, path = int(sys.argv[1]), sys.argv[2]
+db = sqlite3.connect(path)
+db.execute("create table session_v2 (id text primary key, directory text, title text, time_created integer, time_updated integer)")
+for sid, title, directory, age_min in (
+        ("ses_self", "this one", "/proj/self", 1),
+        ("ses_other", "Alpha status update", "/proj/bike", 4),
+        ("ses_stale", "old work", "/proj/stale", 90)):
+    created = (now - age_min * 60) * 1000
+    db.execute("insert into session_v2 values (?, ?, ?, ?, ?)", (sid, directory, title, created, created))
+db.commit()
+PY
+  printf 'ses_other\n' > "$ws/runs/otherproj/session.id"
+  printf 'ses_self\n' > "$ws/runs/a/session.id"
+  out=$(WS_SESSION_DB="$db" WS_SESSION_ACTIVE_MIN=30 bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>/dev/null) || true
+  lines=$(grep -c '^other session:' <<< "$out" || true)
+  if [ "$lines" = 1 ] && grep -q 'ses_other (otherproj, "Alpha status update")' <<< "$out" \
+    && grep -q '4 min ago' <<< "$out" && ! grep -q ses_self <<< "$out" && ! grep -q ses_stale <<< "$out"; then
+    echo "other sessions: one live line, named by project, without this session or a stale one ok"
+  else echo "other sessions FAILED: [$out]"; rc=1; fi
+  # The window honours WS_SESSION_ACTIVE_MIN: 3 minutes leaves the 4-minute session out.
+  out=$(WS_SESSION_DB="$db" WS_SESSION_ACTIVE_MIN=3 bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>/dev/null) || true
+  if [ -z "$out" ]; then
+    echo "other sessions honours WS_SESSION_ACTIVE_MIN ok"
+  else echo "other session window FAILED: [$out]"; rc=1; fi
+  # A store holding only this session prints nothing.
+  only="$work/sessions-only.db"
+  python3 -I - "$now" "$only" <<'PY'
+import sqlite3, sys
+now, path = int(sys.argv[1]), sys.argv[2]
+db = sqlite3.connect(path)
+db.execute("create table session_v2 (id text primary key, directory text, title text, time_created integer, time_updated integer)")
+db.execute("insert into session_v2 values ('ses_self', '/proj/self', 'this one', ?, ?)", ((now - 60) * 1000, (now - 60) * 1000))
+db.commit()
+PY
+  out=$(WS_SESSION_DB="$only" bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>/dev/null) || true
+  if [ -z "$out" ]; then
+    echo "other sessions prints nothing when this session is the only one ok"
+  else echo "other sessions only-self FAILED: [$out]"; rc=1; fi
+  # A missing store or an unreadable one prints nothing and exits 0.
+  x=0; out=$(WS_SESSION_DB="$work/no-such.db" bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>&1) || x=$?
+  printf 'not a database\n' > "$work/broken.db"
+  out2=$(WS_SESSION_DB="$work/broken.db" bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>&1) || true
+  if [ "$x" = 0 ] && [ -z "$out" ] && [ -z "$out2" ]; then
+    echo "other sessions stays silent and exits 0 for a missing or unreadable store ok"
+  else echo "other sessions bad store FAILED (exit $x): [$out] [$out2]"; rc=1; fi
+  # The legacy 1.x session table is read when the 2.x one is absent.
+  legacy="$work/sessions-legacy.db"
+  python3 -I - "$now" "$legacy" <<'PY'
+import sqlite3, sys
+now, path = int(sys.argv[1]), sys.argv[2]
+db = sqlite3.connect(path)
+db.execute("create table session (id text primary key, directory text, title text, time_created integer, time_updated integer)")
+for sid, title, directory, age_min in (
+        ("ses_self", "this one", "/proj/self", 1),
+        ("ses_legacy", "Legacy session", "/proj/legacy", 2)):
+    created = (now - age_min * 60) * 1000
+    db.execute("insert into session values (?, ?, ?, ?, ?)", (sid, directory, title, created, created))
+db.commit()
+PY
+  out=$(WS_SESSION_DB="$legacy" bash -c '. "$1/scripts/lib.sh"; other_session_lines ses_self' _ "$ws" 2>/dev/null) || true
+  if grep -q 'ses_legacy' <<< "$out" && ! grep -q ses_self <<< "$out"; then
+    echo "other sessions reads the legacy session table ok"
+  else echo "other sessions legacy table FAILED: [$out]"; rc=1; fi
+  return "$rc"
+}
+# A chat session exports its folder and workspace into every tool shell. Cold start must take the chat branch only
+# when no slug was given, and the suite must clear both variables so a run from a chat tab still tests the project.
+chat_env_cases() { # <root> <scratch>
+  local root="$1" t="$2" slugx out x rc=0
+  mkdir -p "$t/proj" "$t/chat" "$root/projects" "$root/runs" "$root/plans" "$root/state" \
+    "$root/lessons" "$root/reports" "$root/agents"
+  git -C "$t/proj" init -q -b main
+  git -C "$t/proj" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+  slugx="chat-env-fixture"
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$t/proj" > "$root/projects/$slugx.conf"
+  # Cold start runs doctor and wake after the header; the cases read only the branch before them, so stub both.
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$root/scripts/doctor.sh"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$root/scripts/wake.sh"
+  chmod +x "$root/scripts/doctor.sh" "$root/scripts/wake.sh"
+  # An explicit slug wins over the chat line: the project's brief, with no chat line beside it.
+  x=0; out=$(WS_CHAT_DIR="$t/chat" WS_CHAT_WORKSPACE="$root" WS_PROJECT= "$root/scripts/cold-start.sh" "$slugx" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^=== ws cold-start' <<< "$out" && ! grep -q '^chat: ' <<< "$out"; } \
+    && echo "cold start with a chat env and a slug prints the project brief ok" \
+    || { echo "cold start chat env with a slug FAILED (exit $x): $out"; rc=1; }
+  # No slug keeps the early chat line and exits before the brief.
+  x=0; out=$(WS_CHAT_DIR="$t/chat" WS_CHAT_WORKSPACE="$root" WS_PROJECT= "$root/scripts/cold-start.sh" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$(grep -c '^chat: ' <<< "$out")" = 1 ] \
+    && grep -qxF "chat: $t/chat (not a project)" <<< "$out" \
+    && ! grep -q '^=== ws cold-start' <<< "$out"; } \
+    && echo "cold start with a chat env and no slug prints one chat line and no brief ok" \
+    || { echo "cold start chat env with no slug FAILED (exit $x): $out"; rc=1; }
+  # A child suite started with both variables set clears them at its top, before any case runs. It runs with no
+  # timing file: a child suite would truncate its parent's per-check timings when it starts.
+  x=0; out=$(WS_CHAT_DIR="$t/chat" WS_CHAT_WORKSPACE="$root" WS_SELFTEST_TIMES= bash "$root/scripts/selftest.sh" --chat-env-self 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qx "the suite's own environment carries no chat session folder or workspace ok" <<< "$out"; } \
+    && echo "a suite started from a chat env clears it at the top ok" \
+    || { echo "suite chat env FAILED (exit $x): $out"; rc=1; }
+  return "$rc"
+}
+# Run only the chat-env cases. The -before form replaces cold-start.sh with another revision's, so the slug case can be
+# shown failing on the code before the change. Every run copies the scripts into scratch: the cases stub doctor and
+# wake and write a project conf, which must never touch this checkout.
+if [ "${1:-}" = --chat-env ] || [ "${1:-}" = --chat-env-before ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  root="$d/ws"; mkdir -p "$root/projects"
+  cp -a "$WS/bin" "$WS/scripts" "$WS/schema" "$root/"
+  cp "$WS/config.sh" "$WS/VERSION" "$root/"
+  if [ "${1:-}" = --chat-env-before ]; then
+    ref="${2:?usage: selftest.sh --chat-env-before <git-ref>}"
+    git -C "$WS" show "$ref:scripts/cold-start.sh" > "$root/scripts/cold-start.sh" \
+      || { echo "no scripts/cold-start.sh at $ref"; exit 1; }
+  fi
+  chat_env_cases "$root" "$d/case"; exit $?
+fi
+# Stop after the suite's own chat-env check, so the focused case can start it with the variables set.
+if [ "${1:-}" = --chat-env-self ]; then exit 0; fi
 # Run only the resolve_slug pin cases, so a change there is checked without the whole suite. The -before form runs
 # them against another revision's lib.sh, so the cases can be shown failing on the code before the change.
 if [ "${1:-}" = --resolve-slug ] || [ "${1:-}" = --resolve-slug-before ]; then
@@ -1844,6 +2384,23 @@ if [ "${1:-}" = --resolve-slug ] || [ "${1:-}" = --resolve-slug-before ]; then
     git -C "$WS" show "$ref:scripts/lib.sh" > "$root/scripts/lib.sh" || { echo "no scripts/lib.sh at $ref"; exit 1; }
   fi
   resolve_slug_pin_cases "$root"
+  exit $?
+fi
+# Run only the session-hygiene cases, so a change there is checked without the whole suite. The -before form runs
+# them against another revision's bin/ws, lib.sh, config.sh and sessions.py, so the cases can be shown failing on
+# the code before the change (a ref without sessions.py leaves it out, and the helper cases fail).
+if [ "${1:-}" = --session-hygiene ] || [ "${1:-}" = --session-hygiene-before ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  root="$WS"
+  if [ "${1:-}" = --session-hygiene-before ]; then
+    ref="${2:?usage: selftest.sh --session-hygiene-before <git-ref>}"
+    root="$d/ws"; mkdir -p "$root/bin" "$root/scripts"
+    for f in bin/ws scripts/lib.sh scripts/sessions.py config.sh; do
+      git -C "$WS" show "$ref:$f" > "$root/$f" 2>/dev/null || rm -f "$root/$f"
+    done
+    cp "$WS/config.sh" "$root/config.sh"
+  fi
+  session_hygiene_cases "$root" "$d/case"
   exit $?
 fi
 # Run only the evidence-archive cases, so a change there is checked without the whole suite. The -before form runs
@@ -2062,6 +2619,691 @@ if [ "${1:-}" = --evidence ]; then
   x=0; evidence_cases "$WS" "$d" || x=$?
   exit "$x"
 fi
+# The spend report, on a stand-in of the 2.x store: one session of each kind, a stored cost, a row stored with cost 0
+# priced from its token classes, and a row no price covers. Rows sit at a fixed local midday, so the by-day grouping
+# reads the same at any hour, and a second store straddles local midnight for the day boundary. Prints one line per
+# case and returns 1 when any fails.
+spend_cases() {
+  local t db bdb proj now day midnight prev_day next_day out x rc=0
+  t=$(mktemp -d)
+  db="$t/spend.db"; bdb="$t/spend-boundary.db"; proj="$t/projects"; mkdir -p "$proj"
+  printf 'PROJECT_PATH="/p/demo"\n' > "$proj/demo.conf"
+  now=$(date -d 'today 12:00' +%s); day=$(date -d "@$now" +%F)
+  midnight=$(date -d '2026-11-15 00:00' +%s)
+  prev_day=$(date -d "@$((midnight - 60))" +%F); next_day=$(date -d "@$midnight" +%F)
+  python3 -I - "$db" "$now" "$bdb" "$midnight" <<'PY'
+import json, sqlite3, sys
+
+def store(path):
+    db = sqlite3.connect(path)
+    db.execute("create table session_v2 (id text primary key, directory text, title text, "
+               "time_created integer, time_updated integer)")
+    db.execute("create table session_message (id text primary key, session_id text, time_created integer, "
+               "time_updated integer, data text)")
+    return db
+
+def session(db, sid, title, when):
+    db.execute("insert into session_v2 values (?, '/p/demo', ?, ?, ?)",
+               (sid, title, when * 1000, when * 1000))
+
+def message(db, sid, index, when, model, cost, tokens):
+    data = {"role": "assistant", "model": {"providerID": "opencode-go", "id": model}, "cost": cost}
+    if tokens:
+        data["tokens"] = {"input": tokens[0], "output": tokens[1],
+                          "cache": {"read": tokens[2], "write": 0}, "reasoning": 0}
+    db.execute("insert into session_message values (?, ?, ?, ?, ?)",
+               (f"{sid}-{index}", sid, when * 1000, when * 1000, json.dumps(data)))
+
+db, now = store(sys.argv[1]), int(sys.argv[2])
+session(db, "s_rev", "ws:demo:review:alpha", now - 600)
+session(db, "s_bench", "ws:demo:bench-abcd", now - 600)
+session(db, "s_build", "ws:demo:build-thing", now - 600)
+session(db, "s_orch", "Build the thing", now - 600)
+message(db, "s_rev", 1, now - 300, "deepseek-v4.1-flash", 1.0, (50000, 1000, 50000))
+message(db, "s_rev", 2, now - 290, "deepseek-v4.1-flash", 0, (1000000, 1000000, 0))
+message(db, "s_bench", 1, now - 280, "deepseek-v4.1-flash", 2.0, (100000, 2000, 100000))
+message(db, "s_build", 1, now - 270, "mystery-model", 0, None)
+message(db, "s_orch", 1, now - 260, "deepseek-v4.1-flash", 0.5, (100000, 500, 200000))
+db.commit()
+
+db, midnight = store(sys.argv[3]), int(sys.argv[4])
+session(db, "s_mid", "ws:demo:review:midnight", midnight - 60)
+message(db, "s_mid", 1, midnight - 60, "deepseek-v4.1-flash", 0.1, (1000, 10, 0))
+message(db, "s_mid", 2, midnight + 60, "deepseek-v4.1-flash", 0.2, (2000, 20, 0))
+db.commit()
+PY
+  x=0; out=$(WS_ALLOWANCE_DB="$db" WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 7 --now "$now" --projects-dir "$proj" 2>&1) || x=$?
+  # The failure line ends at the exit code so that the gate's marker set (`ws teeth`: `<case name> FAILED: <detail>`)
+  # reads this case as a bite when it is reverted; the report's own output follows on its own lines.
+  [ "$x" = 0 ] || { echo "spend report FAILED: exit $x"; echo "$out"; rm -rf "$t"; return 1; }
+  printf '%s\n' "$out" > "$t/text"
+  { grep -qxF "  $day  \$4.25  5 calls  median context 250,000  output 1,003,500  unpriced 1" <<< "$out" \
+    && grep -qxF "  review  sessions 1  calls 2  cost \$1.75  \$1.75/session  unpriced 0" <<< "$out" \
+    && grep -qxF "  bench  sessions 1  calls 1  cost \$2.00  \$2.00/session  unpriced 0" <<< "$out" \
+    && grep -qxF "  builder  sessions 1  calls 1  cost ? (unmeasured: stored cost is 0 and no price in WS_ALLOWANCE_PRICES)  ? (unmeasured: no priced rows)/session  unpriced 1" <<< "$out" \
+    && grep -qxF "  orchestrator  sessions 1  calls 1  cost \$0.50  \$0.50/session  unpriced 0" <<< "$out" \
+    && grep -qxF "  \$2.00  1 calls  max context 200,000  demo  ws:demo:bench-abcd" <<< "$out" \
+    && grep -qxF "  \$1.75  2 calls  max context 1,000,000  demo  ws:demo:review:alpha" <<< "$out" \
+    && grep -qxF "  \$0.50  1 calls  max context 300,000  demo  Build the thing" <<< "$out" \
+    && grep -qxF "  ? (unmeasured: stored cost is 0 and no price in WS_ALLOWANCE_PRICES)  1 calls  max context ? (unmeasured: no context on this run)  demo  ws:demo:build-thing" <<< "$out" \
+    && grep -qxF "  call 1  median context 150,000" <<< "$out" \
+    && grep -qxF "  call 10  median context ? (unmeasured: no context at this call)" <<< "$out" \
+    && grep -qxF "Total: \$4.25  5 calls  4 sessions  1 unpriced" <<< "$out" \
+    && grep -qxF "Of the total, \$3.50 is the client's stored cost and \$0.75 is priced from token classes." <<< "$out" \
+    && grep -qxF "Tokens: input 1,250,000  cache read 350,000  cache write 0  output 1,003,500  reasoning 0" <<< "$out"; } \
+    && echo "the spend report's four tables and totals read ok" \
+    || { echo "spend report tables FAILED:"; echo "$out"; rc=1; }
+  # One unpriced row: counted and named with its model and reason, never as $0.
+  { grep -qxF "Unpriced rows, never counted as \$0: 1" <<< "$out" \
+    && grep -qxF "  opencode-go/mystery-model  1 rows  stored cost is 0 and no price in WS_ALLOWANCE_PRICES" <<< "$out"; } \
+    && echo "an unpriced spend row is counted and named ok" \
+    || { echo "spend unpriced naming FAILED:"; echo "$out"; rc=1; }
+  # The top runs are ordered by cost, highest first.
+  first_top=$(grep -A1 '^Top runs' <<< "$out" | tail -1)
+  [ "$first_top" = "  \$2.00  1 calls  max context 200,000  demo  ws:demo:bench-abcd" ] \
+    && echo "the spend report lists the costliest run first ok" \
+    || { echo "spend top-run order FAILED: '$first_top'"; rc=1; }
+  # --json carries the same numbers: each row is rendered here from the JSON and must be the text's own line.
+  x=0; out=$(WS_ALLOWANCE_DB="$db" WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 7 --now "$now" --projects-dir "$proj" --json 2>&1) || x=$?
+  printf '%s\n' "$out" > "$t/json"
+  if [ "$x" = 0 ] && python3 -I - "$t/text" "$t/json" "$day" <<'PY'
+import json, sys
+text = open(sys.argv[1]).read().splitlines()
+data = json.load(open(sys.argv[2]))
+day = sys.argv[3]
+def money(value, why="no priced rows"):
+    return f"? (unmeasured: {why})" if value is None else f"${value:.2f}"
+def count(value, why="no value"):
+    return f"? (unmeasured: {why})" if value is None else f"{value:,}"
+def need(line):
+    if line not in text:
+        raise AssertionError(f"the text has no line {line!r}")
+if (data["cost"], data["calls"], data["sessions"], data["unpriced_rows"]) != (4.25, 5, 4, 1):
+    raise AssertionError(f"totals {data['cost']} {data['calls']} {data['sessions']} {data['unpriced_rows']}")
+need(f"Total: {money(data['cost'])}  {data['calls']} calls  {data['sessions']} sessions  "
+     f"{data['unpriced_rows']} unpriced")
+need(f"Unpriced rows, never counted as $0: {data['unpriced_rows']}")
+for row in data["unpriced"]:
+    need(f"  {row['model']}  {row['rows']} rows  {row['why']}")
+if [row["date"] for row in data["by_day"]] != [day]:
+    raise AssertionError(f"by day {[row['date'] for row in data['by_day']]}")
+for row in data["by_day"]:
+    unpriced = f"  unpriced {row['unpriced']}" if row["unpriced"] else ""
+    need(f"  {row['date']}  {money(row['cost'], row['cost_reason'])}  {row['calls']} calls  "
+         f"median context {count(row['median_context'], 'no context in this day')}  "
+         f"output {count(row['output'], 'no output tokens on this day')}{unpriced}")
+expected = {"review": (1, 2, 1.75, 1.75, 0), "bench": (1, 1, 2.0, 2.0, 0),
+            "builder": (1, 1, None, None, 1), "orchestrator": (1, 1, 0.5, 0.5, 0)}
+kinds = {row["kind"]: row for row in data["by_kind"]}
+if set(kinds) != set(expected):
+    raise AssertionError(f"kinds {sorted(kinds)}")
+for kind, figures in expected.items():
+    row = kinds[kind]
+    got = (row["sessions"], row["calls"], row["cost"], row["cost_per_session"], row["unpriced"])
+    if got != figures:
+        raise AssertionError(f"{kind} {got} != {figures}")
+    per_session = (count(None, "no sessions" if not row["sessions"] else "no priced rows")
+                   if row["cost_per_session"] is None else money(row["cost_per_session"]))
+    need(f"  {kind}  sessions {row['sessions']}  calls {row['calls']}  "
+         f"cost {money(row['cost'], row['cost_reason'])}  {per_session}/session  unpriced {row['unpriced']}")
+if [row["title"] for row in data["top_runs"]] != ["ws:demo:bench-abcd", "ws:demo:review:alpha",
+                                                  "Build the thing", "ws:demo:build-thing"]:
+    raise AssertionError(f"top runs {[row['title'] for row in data['top_runs']]}")
+for row in data["top_runs"]:
+    need(f"  {money(row['cost'], row['cost_reason'])}  {row['calls']} calls  "
+         f"max context {count(row['max_context'], 'no context on this run')}  "
+         f"{row['project']}  {row['title']}")
+curve = {row["call"]: row["median_context"] for row in data["context_curve"]}
+if curve[1] != 150000 or curve[10] is not None or curve[200] is not None:
+    raise AssertionError(f"context curve {curve}")
+for row in data["context_curve"]:
+    need(f"  call {row['call']}  median context {count(row['median_context'], 'no context at this call')}")
+if data["stored"] is None:
+    need("Of the total, ? (unmeasured: no priced rows)")
+else:
+    need(f"Of the total, {money(data['stored'])} is the client's stored cost and "
+         f"{money(data['estimated'])} is priced from token classes.")
+PY
+  then echo "the spend report's --json carries the same numbers as its text ok"
+  else echo "spend json/text parity FAILED (exit $x):"; cat "$t/json"; rc=1; fi
+  # By day groups on the local calendar: two rows either side of local midnight take two lines.
+  x=0; out=$(WS_ALLOWANCE_DB="$bdb" WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 3650 --now "$((midnight + 120))" --projects-dir "$proj" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qxF "  $next_day  \$0.20  1 calls  median context 2,000  output 20" <<< "$out" \
+    && grep -qxF "  $prev_day  \$0.10  1 calls  median context 1,000  output 10" <<< "$out"; } \
+    && echo "the by-day table splits on local midnight ok" \
+    || { echo "spend day boundary FAILED (exit $x):"; echo "$out"; rc=1; }
+  # A store whose only rows are unpriced prints ? with the reason on every cost, context and token cell; a store
+  # whose rows are priced at zero keeps $0.00 and 0.
+  python3 -I - "$t/only-unpriced.db" "$t/only-zero.db" "$now" <<'PY'
+import json, sqlite3, sys
+
+def store(path):
+    db = sqlite3.connect(path)
+    db.execute("create table session_v2 (id text primary key, directory text, title text, "
+               "time_created integer, time_updated integer)")
+    db.execute("create table session_message (id text primary key, session_id text, time_created integer, "
+               "time_updated integer, data text)")
+    return db
+
+def session(db, sid, title, when):
+    db.execute("insert into session_v2 values (?, '/p/demo', ?, ?, ?)",
+               (sid, title, when * 1000, when * 1000))
+
+def message(db, sid, index, when, model, cost, tokens):
+    data = {"role": "assistant", "model": {"providerID": "opencode-go", "id": model}, "cost": cost}
+    if tokens is not None:
+        data["tokens"] = {"input": tokens[0], "output": tokens[1],
+                          "cache": {"read": tokens[2], "write": tokens[3]}, "reasoning": tokens[4]}
+    db.execute("insert into session_message values (?, ?, ?, ?, ?)",
+               (f"{sid}-{index}", sid, when * 1000, when * 1000, json.dumps(data)))
+
+now = int(sys.argv[3])
+db = store(sys.argv[1])
+session(db, "s_u", "ws:demo:build-unpriced", now - 600)
+message(db, "s_u", 1, now - 300, "mystery-model", 0, None)
+db.commit()
+db = store(sys.argv[2])
+session(db, "s_z", "ws:demo:build-zero", now - 600)
+message(db, "s_z", 1, now - 300, "deepseek-v4.1-flash", 0, (0, 0, 0, 0, 0))
+db.commit()
+PY
+  x=0; out=$(WS_ALLOWANCE_DB="$t/only-unpriced.db" WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 7 --now "$now" --projects-dir "$proj" 2>&1) || x=$?
+  { [ "$x" = 0 ] \
+    && grep -qxF "  $day  ? (unmeasured: stored cost is 0 and no price in WS_ALLOWANCE_PRICES)  1 calls  median context ? (unmeasured: no context in this day)  output ? (unmeasured: no output tokens on this day)  unpriced 1" <<< "$out" \
+    && grep -qxF "  builder  sessions 1  calls 1  cost ? (unmeasured: stored cost is 0 and no price in WS_ALLOWANCE_PRICES)  ? (unmeasured: no priced rows)/session  unpriced 1" <<< "$out" \
+    && grep -qxF "  ? (unmeasured: stored cost is 0 and no price in WS_ALLOWANCE_PRICES)  1 calls  max context ? (unmeasured: no context on this run)  demo  ws:demo:build-unpriced" <<< "$out" \
+    && grep -qxF "Total: ? (unmeasured: no priced rows)  1 calls  1 sessions  1 unpriced" <<< "$out" \
+    && grep -qxF "Of the total, ? (unmeasured: no priced rows)" <<< "$out" \
+    && grep -qxF "Tokens: input ? (unmeasured: no input token class)  cache read ? (unmeasured: no cache-read token class)  cache write ? (unmeasured: no cache-write token class)  output ? (unmeasured: no output token class)  reasoning ? (unmeasured: no reasoning token class)" <<< "$out"; } \
+    && echo "an unpriced-only spend row prints ? with the reason on every cell ok" \
+    || { echo "spend unpriced-only markers FAILED (exit $x):"; echo "$out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB="$t/only-zero.db" WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 7 --now "$now" --projects-dir "$proj" 2>&1) || x=$?
+  { [ "$x" = 0 ] \
+    && grep -qxF "  $day  \$0.00  1 calls  median context 0  output 0" <<< "$out" \
+    && grep -qxF "  builder  sessions 1  calls 1  cost \$0.00  \$0.00/session  unpriced 0" <<< "$out" \
+    && grep -qxF "  \$0.00  1 calls  max context 0  demo  ws:demo:build-zero" <<< "$out" \
+    && grep -qxF "Total: \$0.00  1 calls  1 sessions  0 unpriced" <<< "$out" \
+    && grep -qxF "Tokens: input 0  cache read 0  cache write 0  output 0  reasoning 0" <<< "$out"; } \
+    && echo "a measured-zero spend row keeps \$0.00 and 0 ok" \
+    || { echo "spend measured-zero values FAILED (exit $x):"; echo "$out"; rc=1; }
+  # Read-only: a database file the user cannot write to still reports, and nothing is held.
+  chmod a-w "$db"
+  x=0; out=$(WS_ALLOWANCE_DB="$db" WS_ALLOWANCE_HOLD=0 WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0,0.6' \
+    "$WS/bin/ws" --project demo spend --days 7 --now "$now" --projects-dir "$proj" 2>&1) || x=$?
+  chmod u+w "$db"
+  { [ "$x" = 0 ] && grep -q '^Total: \$4.25' <<< "$out"; } \
+    && echo "a read-only database file still reports and nothing holds it ok" \
+    || { echo "spend read-only FAILED (exit $x):"; echo "$out"; rc=1; }
+  # A missing or unreadable store, and a bad --days, fail loud instead of reporting zero spend.
+  x=0; out=$(WS_ALLOWANCE_DB="$t/none.db" "$WS/bin/ws" --project demo spend --days 7 2>&1) || x=$?
+  { [ "$x" = 2 ] && grep -q 'no OpenCode database at' <<< "$out"; } \
+    && echo "a missing spend database fails loud ok" \
+    || { echo "spend missing database FAILED (exit $x):"; echo "$out"; rc=1; }
+  printf 'not a database\n' > "$t/bad.db"
+  x=0; out=$(WS_ALLOWANCE_DB="$t/bad.db" "$WS/bin/ws" spend 2>&1) || x=$?
+  { [ "$x" = 2 ] && grep -q 'spend report failed: cannot read' <<< "$out"; } \
+    && echo "an unreadable spend database fails loud ok" \
+    || { echo "spend unreadable database FAILED (exit $x):"; echo "$out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB="$db" "$WS/bin/ws" spend --days 0 2>&1) || x=$?
+  { [ "$x" = 2 ] && grep -q 'at least 1' <<< "$out"; } \
+    && echo "a spend window below one day fails loud ok" \
+    || { echo "spend bad days FAILED (exit $x):"; echo "$out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB="$db" "$WS/bin/ws" --project nosuch spend --days 7 --projects-dir "$proj" 2>&1) || x=$?
+  { [ "$x" = 2 ] && grep -q "no registered project 'nosuch'" <<< "$out"; } \
+    && echo "an unregistered spend project fails loud ok" \
+    || { echo "spend unknown project FAILED (exit $x):"; echo "$out"; rc=1; }
+  "$WS/bin/ws" help | grep -q '^ws spend ' \
+    && echo "ws help names the spend report ok" \
+    || { echo "ws help spend entry FAILED"; rc=1; }
+  rm -rf "$t"
+  return $rc
+}
+# The cost measure: a stored cost prints plain, a stored 0 is priced from its token classes at WS_ALLOWANCE_PRICES and
+# marked ~, and a run neither source can price reads ? with the reason, never $0. The result line and the bench's
+# corpus and replayed rows use the one helper, on a scratch copy of the workspace so no case touches the real runs/.
+cost_measure_cases() { # <root>
+  local root="$1" t cw cp result out x rc=0 prices corpus
+  t=$(mktemp -d); cw="$t/ws"; cp="$t/proj"
+  mkdir -p "$cw/projects" "$cw/runs/demo" "$cw/plans/demo" "$t/bench"
+  cp -a "$root/scripts" "$cw/scripts"
+  cp "$root/config.sh" "$cw/config.sh"
+  cp "$root/VERSION" "$cw/VERSION"
+  cp "$root/checklist.md" "$cw/checklist.md"
+  mkdir -p "$cp"; git -C "$cp" init -q -b main
+  git -C "$cp" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+  git -C "$cp" worktree add -q -b agent/demo "$cp/.worktrees/demo"
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$cp" > "$cw/projects/demo.conf"
+  printf '# cost task\n\nNo visible change; the cost measure is checked here.\n' > "$cw/plans/demo/demo.md"
+  printf 'task=%s\n' "$cw/plans/demo/demo.md" > "$cw/runs/demo/demo.task.txt"
+  # Five token classes of 1M each, so the price table entry 1,1,1,1,1 prices the log at $5.0000.
+  cost_jsonl() { # <total_cost_usd> <model>
+    printf '%s\n' \
+      '{"type":"step_finish","sessionID":"ses_cost","part":{"tokens":{"input":1000000,"output":1000000,"reasoning":1000000,"cache":{"read":1000000,"write":1000000}}}}' \
+      "{\"type\":\"result\",\"sessionID\":\"ses_cost\",\"total_cost_usd\":$1,\"duration_ms\":60000,\"model\":\"$2\",\"usage\":{},\"permission_denials\":[],\"structured_output\":{\"status\":\"done\",\"summary\":\"s\",\"files_changed\":[],\"commits\":[],\"tests\":null,\"denied\":[],\"unknowns\":[],\"open_questions\":[],\"done_when\":[],\"edge_cases\":{\"platform\":\"n/a: no browser feature\",\"time\":\"n/a: no clock\",\"stored_data\":\"n/a: no stored shape\",\"state_resets\":\"n/a: no user input\"}}}" \
+      > "$cw/runs/demo/demo.jsonl"
+  }
+  # A result with the duration and usage the measure cases vary: none, a measured zero, and a measured value.
+  measure_jsonl() { # <cost> <model> <duration-ms|none> <usage-json>
+    local so='{"status":"done","summary":"s","files_changed":[],"commits":[],"tests":null,"denied":[],"unknowns":[],"open_questions":[],"done_when":[],"edge_cases":{"platform":"n/a: no browser feature","time":"n/a: no clock","stored_data":"n/a: no stored shape","state_resets":"n/a: no user input"}}'
+    {
+      printf '{"type":"result","sessionID":"ses_cost","total_cost_usd":%s,' "$1"
+      [ "$3" = none ] || printf '"duration_ms":%s,' "$3"
+      printf '"model":"%s","usage":%s,"permission_denials":[],"structured_output":%s}\n' "$2" "$4" "$so"
+    } > "$cw/runs/demo/demo.jsonl"
+  }
+  prices='opencode-go/deepseek-v4.1-flash=1,1,1,1,1'
+  cost_jsonl 0 opencode-go/deepseek-v4.1-flash
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=~\$5\.0000 ' <<< "$out"; } \
+    && echo "the result line prices a stored-0 run from its token classes ok" \
+    || { echo "cost measure estimate FAILED (exit $x): $out"; rc=1; }
+  cost_jsonl 1.5 opencode-go/deepseek-v4.1-flash
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=\$1\.5000 ' <<< "$out"; } \
+    && echo "the result line keeps a stored cost plain and ignores the tokens ok" \
+    || { echo "cost measure stored FAILED (exit $x): $out"; rc=1; }
+  cost_jsonl 0 opencode-go/mystery-model
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=? (no price for opencode-go/mystery-model) ' <<< "$out" && ! grep -q '^cost=\$' <<< "$out"; } \
+    && echo "an unpriceable run reads ? with its reason, never \$0 ok" \
+    || { echo "cost measure unpriced FAILED (exit $x): $out"; rc=1; }
+  # The result line's duration and token measures: an absent one prints ? with its reason, a measured zero stays 0,
+  # and a measured value keeps the value.
+  measure_jsonl 1.5 opencode-go/deepseek-v4.1-flash none '{}'
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] \
+    && grep -q 'cost=\$1\.5000 ? (unmeasured: no duration) out=? (unmeasured: no output tokens) cache_read=? (unmeasured: no cache reads) ' <<< "$out"; } \
+    && echo "absent result-line measures print ? with their reasons ok" \
+    || { echo "result-line absent measures FAILED (exit $x): $out"; rc=1; }
+  measure_jsonl 1.5 opencode-go/deepseek-v4.1-flash 0 '{"output_tokens":0,"cache_read_input_tokens":0}'
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q 'cost=\$1\.5000 0min out=0 cache_read=0 ' <<< "$out"; } \
+    && echo "measured-zero result-line measures print 0 ok" \
+    || { echo "result-line measured zero FAILED (exit $x): $out"; rc=1; }
+  measure_jsonl 1.5 opencode-go/deepseek-v4.1-flash 120000 '{"output_tokens":42,"cache_read_input_tokens":7}'
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q 'cost=\$1\.5000 2min out=42 cache_read=7 ' <<< "$out"; } \
+    && echo "measured result-line measures print their values ok" \
+    || { echo "result-line measured values FAILED (exit $x): $out"; rc=1; }
+  # The audit snapshot's rows are real measures: a row with every value keeps them, and a row whose measures are empty
+  # prints the markers, so this is not only the test fixture above.
+  audit="$root/reports/audit-2026-12-05/metrics/runs.tsv"
+  if [ -f "$audit" ]; then
+    IFS=$'\t' read -r amin acost aout acache <<< "$(awk -F'\t' 'NR>1 && $7+0 > 0 && $6!="" && $8!="" && $9!="" {print $6"\t"$7"\t"$8"\t"$9; exit}' "$audit")"
+    ams=$(awk -v m="$amin" 'BEGIN { printf "%.0f", m * 60000 }')
+    amin_int=$(awk -v m="$amin" 'BEGIN { printf "%.0f", int(m) }')
+    measure_jsonl "$acost" opencode-go/deepseek-v4.1-flash "$ams" "{\"output_tokens\":$aout,\"cache_read_input_tokens\":$acache}"
+    x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+    cost4=$(printf '%.4f' "$acost")
+    { [ "$x" = 0 ] && grep -q "cost=\$$cost4 ${amin_int}min out=$aout cache_read=$acache " <<< "$out"; } \
+      && { echo "a real audit row keeps its result-line measures: $(grep '^cost=' <<< "$out" | head -1 | cut -c1-220)"; } \
+      || { echo "result-line real audit row FAILED (exit $x): $out"; rc=1; }
+    python3 -I - "$cw/runs/demo/demo.jsonl" <<'PY'
+import json, sys
+so = {"status": "done", "summary": "s", "files_changed": [], "commits": [], "tests": None, "denied": [],
+      "unknowns": [], "open_questions": [], "done_when": [],
+      "edge_cases": {"platform": "n/a: no browser feature", "time": "n/a: no clock",
+                     "stored_data": "n/a: no stored shape", "state_resets": "n/a: no user input"}}
+with open(sys.argv[1], "w") as fh:
+    fh.write(json.dumps({"type": "result", "sessionID": "ses_cost", "model": "opencode-go/deepseek-v4.1-flash",
+                         "permission_denials": [], "structured_output": so}, separators=(",", ":")) + "\n")
+PY
+    x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+    { [ "$x" = 0 ] && grep -q 'cost=? (no token classes) ? (unmeasured: no duration) out=? (unmeasured: no output tokens) cache_read=? (unmeasured: no cache reads) ' <<< "$out"; } \
+      && { echo "a real audit row with no measures prints the markers: $(grep '^cost=' <<< "$out" | head -1 | cut -c1-220)"; } \
+      || { echo "result-line real audit absent row FAILED (exit $x): $out"; rc=1; }
+  fi
+  # The store's row is preferred: its 1M input prices at $1.0000 where the log's five classes would price at $5.0000.
+  python3 -I - "$t/oc.db" <<'PY'
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("create table session_message (id text primary key, session_id text, time_created integer, "
+           "time_updated integer, data text)")
+data = {"role": "assistant", "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "cost": 0,
+        "tokens": {"input": 1000000, "output": 0, "cache": {"read": 0, "write": 0}, "reasoning": 0}}
+db.execute("insert into session_message values ('m1', 'ses_cost', 0, 0, ?)", (json.dumps(data),))
+db.commit()
+PY
+  cost_jsonl 0 opencode-go/deepseek-v4.1-flash
+  x=0; out=$(WS_ALLOWANCE_DB="$t/oc.db" WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=~\$1\.0000 ' <<< "$out"; } \
+    && echo "the result line prefers the store row over the run log ok" \
+    || { echo "cost measure store row FAILED (exit $x): $out"; rc=1; }
+  # A store whose row is gone falls back to the log rather than reading unknown.
+  x=0; out=$(WS_ALLOWANCE_DB="$t/none.db" WS_ALLOWANCE_PRICES="$prices" "$cw/scripts/check-result.sh" --project demo demo 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=~\$5\.0000 ' <<< "$out"; } \
+    && echo "a missing store row falls back to the run log ok" \
+    || { echo "cost measure store fallback FAILED (exit $x): $out"; rc=1; }
+  # The corpus records the same measure, with the ~ marker a report reader can see.
+  corpus="$t/corpus.tsv"
+  x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$cw/scripts/bench.py" corpus-add "$corpus" demo deadbeef 1 full "" "$cw/runs/demo/demo.jsonl" || x=$?
+  { [ "$x" = 0 ] && [ "$(awk -F'\t' 'NR > 1 {print $5}' "$corpus")" = "~5.0000" ]; } \
+    && echo "the corpus records the priced estimate with its tilde ok" \
+    || { echo "cost measure corpus FAILED (exit $x): $(cat "$corpus" 2>/dev/null)"; rc=1; }
+  # A replayed row carries the same measure, and the report renders it as a number with the tilde note.
+  result="$t/run1.result.txt"; printf 'done: stand-in\n' > "$result"
+  printf '# cost task\n\n## Done when\n- it works\n' > "$t/task.md"
+  x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$cw/scripts/bench.py" runs-start "$t/bench/runs.tsv" run1 demo arm1 1 deadbeef || x=$?
+  [ "$x" = 0 ] && { x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$cw/scripts/bench.py" runs-finish "$t/bench/runs.tsv" run1 pass "$result" - "$cw/runs/demo/demo.jsonl" "$t/task.md" || x=$?; }
+  { [ "$x" = 0 ] && [ "$(awk -F'\t' '$1=="run1"{print $17}' "$t/bench/runs.tsv")" = "~5.0000" ]; } \
+    && echo "a replayed row records the priced estimate ok" \
+    || { echo "cost measure replayed row FAILED (exit $x): $(cat "$t/bench/runs.tsv" 2>/dev/null)"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$cw/scripts/bench.py" report demo="$t/bench/runs.tsv" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qE '^  cost \$ +5\.00$' <<< "$out" \
+    && grep -q 'a cost recorded with ~ is priced from token classes at WS_ALLOWANCE_PRICES' <<< "$out"; } \
+    && echo "the bench report shows the estimate as a number and names the tilde ok" \
+    || { echo "cost measure report FAILED (exit $x): $out"; rc=1; }
+  # A stored cost keeps its own value in the corpus, as it did before the estimate existed.
+  cost_jsonl 1.5 opencode-go/deepseek-v4.1-flash
+  x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$cw/scripts/bench.py" corpus-add "$corpus" demo deadbeef 1 full "" "$cw/runs/demo/demo.jsonl" || x=$?
+  { [ "$x" = 0 ] && [ "$(awk -F'\t' 'NR > 1 {print $5}' "$corpus")" = "1.5" ]; } \
+    && echo "the corpus keeps a stored cost plain ok" \
+    || { echo "cost measure corpus stored FAILED (exit $x): $(cat "$corpus" 2>/dev/null)"; rc=1; }
+  rm -rf "$t"
+  return $rc
+}
+# The bench's measures: a log with no value for a measure reads ? with its reason from `bench metrics` and from the
+# report's mean table; a measured 0 stays 0 and a measured value keeps the value. One arm per shape, so the mean
+# table has all three side by side.
+bench_measure_cases() { # <root>
+  local root="$1" t out x=0 rc=0 prices opencode
+  t=$(mktemp -d); mkdir -p "$t/bench"
+  printf '%s\n' '{"type":"result","num_turns":3,"total_cost_usd":0.5,"duration_ms":150000,"usage":{"output_tokens":55,"cache_read_input_tokens":5799},"permission_denials":[]}' > "$t/measured.jsonl"
+  printf '%s\n' '{"type":"result","num_turns":1,"total_cost_usd":0,"duration_ms":0,"usage":{"output_tokens":0,"cache_read_input_tokens":0},"permission_denials":[]}' > "$t/zero.jsonl"
+  : > "$t/absent.jsonl"
+  # A stored 0 (what a subscription leaves) is priced from the token classes and marked ~; a model with no price
+  # prints ? with the reason; a positive stored cost prints itself; a telemetry zero is absent because a run always
+  # takes at least one model call, while a token class or a duration the log reports as 0 stays 0.
+  printf '%s\n' \
+    '{"type":"system","subtype":"init","model":"test/priced"}' \
+    '{"type":"step_finish","part":{"tokens":{"input":500000,"output":250000,"cache":{"read":0,"write":0}}}}' \
+    '{"type":"result","num_turns":1,"total_cost_usd":0,"duration_ms":1000,"model":"test/priced","usage":{"output_tokens":250000,"cache_read_input_tokens":0},"permission_denials":[]}' \
+    > "$t/priced.jsonl"
+  printf '%s\n' \
+    '{"type":"system","subtype":"init","model":"test/unknown"}' \
+    '{"type":"step_finish","part":{"tokens":{"input":500000,"output":250000,"cache":{"read":0,"write":0}}}}' \
+    '{"type":"result","num_turns":1,"total_cost_usd":0,"duration_ms":1000,"model":"test/unknown","usage":{"output_tokens":250000,"cache_read_input_tokens":0},"permission_denials":[]}' \
+    > "$t/noprice.jsonl"
+  printf '%s\n' \
+    '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}' \
+    '{"type":"result","num_turns":0,"total_cost_usd":1.5,"duration_ms":150000,"usage":{"output_tokens":0,"cache_read_input_tokens":0},"permission_denials":[]}' \
+    > "$t/zero-telemetry.jsonl"
+  prices='test/priced=1,1,0,0,0'
+  x=0; out=$(python3 "$root/scripts/bench.py" metrics "$t/measured.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$out" = "turns=3 peak_context=? (unmeasured: no context) mean_context=? (unmeasured: no context) output_tokens=55 cache_reads=5799 cost=0.5 minutes=2.5 denied=0" ]; } \
+    && echo "bench metrics keeps measured values ok" \
+    || { echo "bench metrics measured values FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(python3 "$root/scripts/bench.py" metrics "$t/zero.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^turns=1 .*output_tokens=0 cache_reads=0 cost=? (unmeasured: no token classes) minutes=0.0 denied=0$' <<< "$out"; } \
+    && echo "bench metrics keeps measured zeros and does not price a stored 0 with no token classes ok" \
+    || { echo "bench metrics measured zero FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(python3 "$root/scripts/bench.py" metrics "$t/absent.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] \
+    && grep -q '^turns=? (unmeasured: no model turns) peak_context=? (unmeasured: no context) mean_context=? (unmeasured: no context) output_tokens=? (unmeasured: no output tokens) cache_reads=? (unmeasured: no cache reads) cost=? (unmeasured: no token classes) minutes=? (unmeasured: no duration) denied=? (unmeasured: no result event)$' <<< "$out"; } \
+    && echo "bench metrics prints ? with the reason for every absent measure ok" \
+    || { echo "bench metrics absent measures FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$root/scripts/bench.py" metrics "$t/priced.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$out" = "turns=1 peak_context=500000 mean_context=500000 output_tokens=250000 cache_reads=0 cost=~0.75 minutes=0.0 denied=0" ]; } \
+    && echo "bench metrics prices a stored-0 cost from token classes with ~ ok" \
+    || { echo "bench metrics priced stored-0 cost FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$root/scripts/bench.py" metrics "$t/noprice.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q 'cost=? (unmeasured: no price for test/unknown)' <<< "$out" && ! grep -q 'cost=0' <<< "$out"; } \
+    && echo "bench metrics marks an unpriceable stored-0 cost ? with the reason ok" \
+    || { echo "bench metrics unpriceable cost FAILED (exit $x): $out"; rc=1; }
+  x=0; out=$(WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES="$prices" python3 "$root/scripts/bench.py" metrics "$t/zero-telemetry.jsonl" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^turns=? (unmeasured: no model turns) peak_context=? (unmeasured: no context) mean_context=? (unmeasured: no context) output_tokens=0 cache_reads=0 cost=1.5 minutes=2.5 denied=0$' <<< "$out"; } \
+    && echo "bench metrics keeps a token-class zero but marks telemetry zeros absent, and prints a stored cost plain ok" \
+    || { echo "bench metrics telemetry zero FAILED (exit $x): $out"; rc=1; }
+  # An OpenCode log with no result event carries per-step cost, and the bench line prints it as a stored cost.
+  opencode="$root/scripts/fixtures/opencode-sample.jsonl"
+  if [ -f "$opencode" ]; then
+    x=0; out=$(WS_ALLOWANCE_DB= python3 "$root/scripts/bench.py" metrics "$opencode" 2>&1) || x=$?
+    { [ "$x" = 0 ] && grep -q 'cost=0.0016 ' <<< "$out" && grep -q '^turns=2 ' <<< "$out"; } \
+      && echo "bench metrics prints an OpenCode step cost as the stored cost ok" \
+      || { echo "bench metrics opencode step cost FAILED (exit $x): $out"; rc=1; }
+  fi
+  printf 'run\ttask\tarm\ttrial\tbase\tstate\ttests\tdw_met\tdw_total\tverdict\tblocking\tturns\tpeak_context\tmean_context\toutput_tokens\tcache_reads\tcost\tminutes\tdenied\n' > "$t/bench/runs.tsv"
+  printf 'v1\tt1\tval\t1\tb\tdone\tpass\t\t\tmerge\t0\t10\t1000\t500\t10\t100\t1.0\t5\t0\n' >> "$t/bench/runs.tsv"
+  printf 'z1\tt1\tzero\t1\tb\tdone\t\t\t\tmerge\t0\t1\t0\t0\t0\t0\t0\t0\t0\n' >> "$t/bench/runs.tsv"
+  printf 'm1\tt1\tmiss\t1\tb\tdone\t\t\t\tmerge\t0\t\t\t\t\t\t\t\t\n' >> "$t/bench/runs.tsv"
+  x=0; out=$(python3 "$root/scripts/bench.py" report demo="$t/bench/runs.tsv" 2>&1) || x=$?
+  { [ "$x" = 0 ] \
+    && grep -qE '^  turns +10\.0 +1\.0 +\?$' <<< "$out" \
+    && grep -qE '^  output tokens +10\.0 +0\.0 +\?$' <<< "$out" \
+    && grep -qE '^  cache reads +100 +0\.0 +\?$' <<< "$out" \
+    && grep -qE '^  cost \$ +1\.00 +0\.00 +\?$' <<< "$out" \
+    && grep -qE '^  minutes +5\.0 +0\.0 +\?$' <<< "$out" \
+    && grep -qE '^  denied calls +0\.0 +0\.0 +\?$' <<< "$out" \
+    && grep -q 'unmeasured (?): turns (no model turns); peak context (no context); mean context (no context); output tokens (no output tokens); cache reads (no cache reads); cost \$ (no cost on this row); minutes (no duration); denied calls (no result event)' <<< "$out"; } \
+    && echo "the bench report marks absent measures with ? and a reason, and keeps measured zeros ok" \
+    || { echo "bench report measures FAILED (exit $x): $out"; rc=1; }
+  # The committed audit snapshot is real run data: render its rows through the same report, so the cost and
+  # context lines the task quotes run on real measures and real absences, not only a fixture.
+  audit="$root/reports/audit-2026-12-05/metrics/runs.tsv"
+  if [ -f "$audit" ]; then
+    python3 -I - "$audit" "$t/audit.tsv" <<'PY'
+import csv, sys
+src, dst = sys.argv[1], sys.argv[2]
+cols = ["run", "task", "arm", "trial", "base", "state", "tests", "dw_met", "dw_total", "verdict", "blocking",
+        "turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied"]
+with open(dst, "w") as out:
+    out.write("\t".join(cols) + "\n")
+    with open(src) as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            values = [f'{row["project"]}/{row["name"]}', row["name"], row["family"] or "all", "1", "",
+                      "done", "", "", "", "", "", row["steps"], "", "", row["out_tokens"],
+                      row["cache_read_tokens"], row["cost_usd"], row["minutes"], row["denied"]]
+            out.write("\t".join(values) + "\n")
+PY
+    x=0; out=$(python3 "$root/scripts/bench.py" report "audit=$t/audit.tsv" 2>&1) || x=$?
+    { [ "$x" = 0 ] && grep -qE '^  cost \$' <<< "$out" && grep -qE '^  peak context' <<< "$out" \
+      && grep -qE '\?$' <<< "$out"; } \
+      && { echo "the bench report renders the audit's real rows:"; grep -E '^  (cost \$|turns|peak context|mean context|output tokens|cache reads|minutes|denied calls|unmeasured)' <<< "$out" | sed 's/^/    /'; } \
+      || { echo "bench report audit real rows FAILED (exit $x): $out"; rc=1; }
+  fi
+  rm -rf "$t"
+  return $rc
+}
+# A client selector must reach every call in the launch path: the shared service's commands and TUI, the private
+# server and its attach, and the path --print shows. The selected stand-in records into alt.calls and the one on PATH
+# into path.calls, so a call that falls back to PATH is visible instead of passing as the same client.
+oc_selector_cases() { # <root> <scratch>
+  local root="$1" t="$2" slugx proj port out x rc=0
+  slugx="oc-selector-$(basename "$t" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/-*$//')"
+  proj="$t/proj"
+  mkdir -p "$proj" "$t/home/.config/opencode" "$t/alt" "$t/pathbin" "$t/curl" "$t/tabruns" "$root/projects"
+  git -C "$proj" init -q -b main
+  git -C "$proj" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$proj" > "$root/projects/$slugx.conf"
+  printf '{}\n' > "$t/home/.config/opencode/orchestrator.json"
+  cat > "$t/alt/oc-alt-client" <<'ALT'
+#!/usr/bin/env bash
+log=${OCSEL:?}
+printf '%s\n' "$*" >> "$log/alt.calls"
+case "$1" in
+  --version) echo "opencode v2.2.7"; exit 0 ;;
+  serve)
+    for a in "$@"; do case "$a" in --port=*) printf '%s\n' "${a#--port=}" > "$log/serve.port" ;; esac; done
+    printf '%s\n' "$$" > "$log/serve.pid"
+    printf 'tab_pid=%s\ntab_slug=%s\n' "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "$log/serve.env"
+    exec sleep 60 ;;
+  service)
+    printf 'tab_pid=%s\ntab_slug=%s\n' "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "$log/service.env" ;;
+esac
+printf 'pid=%s\ntab_pid=%s\ntab_slug=%s\n' "$$" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "$log/tui.env"
+exit 0
+ALT
+  cat > "$t/pathbin/opencode" <<'PATHOC'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${OCSEL:?}/path.calls"
+case "$1" in --version) echo "opencode v2.2.7" ;; esac
+exit 0
+PATHOC
+  cat > "$t/curl/curl" <<'CURL'
+#!/usr/bin/env bash
+cat >/dev/null 2>&1
+exit 0
+CURL
+  chmod +x "$t/alt/oc-alt-client" "$t/pathbin/opencode" "$t/curl/curl"
+  port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+  rm -f "$t/alt.calls" "$t/path.calls"
+  out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/tabruns" \
+    WS_OPENCODE_BIN="$t/alt/oc-alt-client" PATH="$t/curl:$t/pathbin:$PATH" OCSEL="$t" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=0 "$root/bin/ws" oc "$slugx" --print 2>&1 || true)
+  { grep -qF "$t/alt/oc-alt-client service set port $port" <<< "$out" \
+    && grep -qF "$t/alt/oc-alt-client service restart" <<< "$out" \
+    && ! grep -qE '(^| )opencode (service|--server|serve)' <<< "$out" \
+    && [ ! -s "$t/path.calls" ]; } \
+    && echo "ws oc --print shows the resolved client in the shared path ok" \
+    || { echo "ws oc shared --print selector FAILED: $out"; rc=1; }
+  : > "$t/alt.calls"; : > "$t/path.calls"
+  x=0; out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/tabruns" \
+    WS_OPENCODE_BIN="$t/alt/oc-alt-client" PATH="$t/curl:$t/pathbin:$PATH" OCSEL="$t" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=0 "$root/bin/ws" oc "$slugx" 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$(sed -n '1p' "$t/alt.calls")" = "service set port $port" ] \
+    && [ "$(sed -n '2p' "$t/alt.calls")" = "service restart" ] && [ ! -s "$t/path.calls" ] \
+    && [ "$(sed -n 's/^tab_pid=//p' "$t/tui.env")" = "$(sed -n 's/^pid=//p' "$t/tui.env")" ] \
+    && [ "$(sed -n 's/^tab_slug=//p' "$t/tui.env")" = "$slugx" ] \
+    && [ "$(sed -n 's/^tab_pid=//p' "$t/service.env")" = none ] \
+    && [ "$(sed -n 's/^tab_slug=//p' "$t/service.env")" = none ] \
+    && [ -f "$t/tabruns/$slugx/tab.$(sed -n 's/^pid=//p' "$t/tui.env")" ]; } \
+    && echo "ws oc runs the shared service and TUI through the resolved client and exports the tab identity ok" \
+    || { echo "ws oc shared selector launch FAILED (exit $x): alt=[$(cat "$t/alt.calls" 2>/dev/null)] path=[$(cat "$t/path.calls" 2>/dev/null)] tui=[$(cat "$t/tui.env" 2>/dev/null)] $out"; rc=1; }
+  rm -f "$t/alt.calls" "$t/path.calls"
+  out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/tabruns" \
+    WS_OPENCODE_BIN="$t/alt/oc-alt-client" PATH="$t/curl:$t/pathbin:$PATH" OCSEL="$t" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=1 "$root/bin/ws" oc "$slugx" --print 2>&1 || true)
+  { grep -qF "$t/alt/oc-alt-client serve --port $port --hostname 127.0.0.1" <<< "$out" \
+    && grep -qF "$t/alt/oc-alt-client --server http://127.0.0.1:$port" <<< "$out" \
+    && ! grep -qE '(^| )opencode (serve|--server)' <<< "$out" \
+    && [ ! -s "$t/path.calls" ]; } \
+    && echo "ws oc --print shows the resolved client in the private path ok" \
+    || { echo "ws oc private --print selector FAILED: $out"; rc=1; }
+  rm -f "$t/alt.calls" "$t/path.calls"
+  out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/tabruns" \
+    WS_OPENCODE_BIN="$t/alt/oc-alt-client" PATH="$t/curl:$t/pathbin:$PATH" OCSEL="$t" \
+    WS_OPENCODE_LINE=1 WS_OC_PORT="$port" "$root/bin/ws" oc "$slugx" --print 2>&1 || true)
+  { grep -qF "$t/alt/oc-alt-client --port $port --hostname 127.0.0.1" <<< "$out" \
+    && ! grep -qE '(^| )opencode --port' <<< "$out" && [ ! -s "$t/path.calls" ]; } \
+    && echo "ws oc --print shows the resolved client in the 1.x path ok" \
+    || { echo "ws oc 1.x --print selector FAILED: $out"; rc=1; }
+  : > "$t/alt.calls"; : > "$t/path.calls"; rm -f "$root/runs/$slugx"/oc.port "$root/runs/$slugx"/oc.password "$root/runs/$slugx"/server.pid
+  x=0; out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/tabruns" \
+    WS_OPENCODE_BIN="$t/alt/oc-alt-client" PATH="$t/curl:$t/pathbin:$PATH" OCSEL="$t" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=1 "$root/bin/ws" oc "$slugx" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qxF "serve --port $port --hostname 127.0.0.1" "$t/alt.calls" \
+    && grep -qxF -- "--server http://127.0.0.1:$port" "$t/alt.calls" && [ ! -s "$t/path.calls" ] \
+    && [ "$(sed -n 's/^tab_pid=//p' "$t/serve.env")" = "$(sed -n 's/^tab_pid=//p' "$t/tui.env")" ] \
+    && [ "$(sed -n 's/^tab_slug=//p' "$t/serve.env")" = "$slugx" ]; } \
+    && echo "ws oc runs the private server and its attach through the resolved client and exports the tab identity ok" \
+    || { echo "ws oc private selector launch FAILED (exit $x): alt=[$(cat "$t/alt.calls" 2>/dev/null)] path=[$(cat "$t/path.calls" 2>/dev/null)] serve=[$(cat "$t/serve.env" 2>/dev/null)] tui=[$(cat "$t/tui.env" 2>/dev/null)] $out"; rc=1; }
+  # A chat launch exports the same tab identity on both its shared-service and private-server paths, so the plugin
+  # records the session and a wake armed from the tab keeps its pid. A copied workspace keeps the fixture's records
+  # out of the real runs/chat.
+  local chatws="$t/chatws" chat_env chatpid
+  mkdir -p "$chatws/bin" "$chatws/scripts" "$chatws/agents" "$chatws/.opencode" "$chatws/projects" "$chatws/lessons" "$t/chatbin" "$t/curlbin" "$t/chatdir" "$t/chattabs"
+  cp "$root/bin/ws" "$chatws/bin/ws"
+  cp "$root/scripts/lib.sh" "$root/scripts/oc-service-password.sh" "$chatws/scripts/"
+  cp "$root/config.sh" "$chatws/config.sh"
+  cp "$root/agents/chat.md" "$chatws/agents/"
+  cp -a "$root/.opencode/plugins-2x" "$chatws/.opencode/"
+  cp "$root/lessons/opencode-2.md" "$chatws/lessons/"
+  printf '#!/usr/bin/env bash\ncase "$1" in --version) echo "opencode v2.2.7"; exit 0 ;; service) printf "tab_pid=%%s\\ntab_slug=%%s\\n" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "${CHAT_ENV:?}.service"; exit 0 ;; serve) printf "tab_pid=%%s\\ntab_slug=%%s\\n" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "${CHAT_ENV:?}.serve"; printf "%%s\\n" "$$" > "${CHAT_ENV}.serve.pid"; exec sleep 60 ;; esac\n{ printf "pid=%%s\\n" "$$"; printf "tab_pid=%%s\\n" "${WS_TAB_PID:-none}"; printf "tab_slug=%%s\\n" "${WS_TAB_SLUG:-none}"; } > "$CHAT_ENV"\nexit 0\n' > "$t/chatbin/opencode"
+  printf '#!/usr/bin/env bash\ncat >/dev/null 2>&1\nexit 0\n' > "$t/curlbin/curl"
+  chmod +x "$t/chatbin/opencode" "$t/curlbin/curl" "$chatws/bin/ws"
+  chat_env="$t/chat-shared.env"; : > "$chat_env"
+  x=0; out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/chattabs" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=0 CHAT_ENV="$chat_env" PATH="$t/chatbin:$PATH" \
+    "$chatws/bin/ws" chat "$t/chatdir" 2>&1) || x=$?
+  chatpid=$(sed -n 's/^pid=//p' "$chat_env" 2>/dev/null) || chatpid=""
+  { [ "$x" = 0 ] && [ "$(sed -n 's/^tab_pid=//p' "$chat_env")" = "$chatpid" ] \
+    && grep -qx 'tab_slug=chat' "$chat_env" \
+    && [ "$(sed -n 's/^tab_pid=//p' "$chat_env.service")" = "$chatpid" ] \
+    && grep -qx 'tab_slug=chat' "$chat_env.service" \
+    && [ -f "$t/chattabs/chat/tab.$chatpid" ]; } \
+    && echo "ws chat shared launch exports the tab identity ok" \
+    || { echo "ws chat shared tab identity FAILED (exit $x): $(cat "$chat_env" 2>/dev/null) $out"; rc=1; }
+  chat_env="$t/chat-private.env"; : > "$chat_env"
+  x=0; out=$(HOME="$t/home" XDG_CONFIG_HOME="$t/home/.config" XDG_STATE_HOME="$t/state" WS_TAB_RUNS_ROOT="$t/chattabs" \
+    WS_OPENCODE_LINE=2 WS_OC_PORT="$port" WS_OC_SESSION_SERVER=1 CHAT_ENV="$chat_env" PATH="$t/chatbin:$t/curlbin:$PATH" \
+    "$chatws/bin/ws" chat "$t/chatdir" 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -qx 'tab_slug=chat' "$chat_env.serve" \
+    && grep -qE '^tab_pid=[0-9]+$' "$chat_env.serve" \
+    && [ "$(sed -n 's/^tab_pid=//p' "$chat_env")" = "$(sed -n 's/^tab_pid=//p' "$chat_env.serve")" ]; } \
+    && echo "ws chat private-server launch exports the tab identity ok" \
+    || { echo "ws chat private tab identity FAILED (exit $x): serve=[$(cat "$chat_env.serve" 2>/dev/null)] tui=[$(cat "$chat_env" 2>/dev/null)] $out"; rc=1; }
+  rm -rf "$root/runs/$slugx" "$root/plans/$slugx"; rm -f "$root/projects/$slugx.conf" "$t/serve.pid"
+  return "$rc"
+}
+# A headless review passes --pure, so no external plugin loads. A builder names its run-events plugin in its inline
+# config; the workspace cold-start plugin returns early when WS_RUN_EVENTS is set, so the builder never receives the
+# orchestrator's brief. The inline config is checked on a real dispatch below.
+opencode_plugin_isolation_case() {
+  grep -qF 'setsid "$ocbin" run --pure --format json ' "$WS/scripts/opencode-review.sh" \
+    && ! grep -qF 'run --pure --format json ' "$WS/scripts/opencode-builder.sh" \
+    && grep -q 'WS_RUN_EVENTS' "$WS/scripts/opencode-builder.sh" \
+    && grep -q 'WS_RUN_EVENTS' "$WS/.opencode/plugins-1x/cold-start.js"
+}
+# Run only the headless plugin isolation case, so the review and builder call shapes can be checked alone.
+if [ "${1:-}" = --opencode-headless-plugin ]; then
+  opencode_plugin_isolation_case \
+    && echo "opencode review runs pure and a builder names its event plugin ok" \
+    || { echo "opencode headless plugin isolation FAILED"; exit 1; }
+  exit 0
+fi
+# Run only the client-selector launch cases, so a change there is checked without the whole suite.
+if [ "${1:-}" = --oc-selector ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  oc_selector_cases "$WS" "$d"; exit $?
+fi
+# A scratch workspace holding one ref's tracked scripts, so a measure case can be run against the code before it.
+before_workspace() { # <ref> <dest>
+  local ref="$1" dest="$2" p
+  mkdir -p "$dest/bin" "$dest/scripts"
+  git -C "$WS" ls-tree -r --name-only "$ref" -- config.sh VERSION checklist.md bin/ws scripts \
+    reports/audit-2026-12-05/metrics/runs.tsv \
+    | while read -r p; do
+        case "$p" in config.sh|VERSION|checklist.md|bin/ws|scripts/*|reports/audit-2026-12-05/metrics/runs.tsv) ;; *) continue ;; esac
+        mkdir -p "$dest/$(dirname "$p")"
+        git -C "$WS" show "$ref:$p" > "$dest/$p"
+      done
+  chmod +x "$dest/bin/ws" "$dest/scripts/"*.sh 2>/dev/null || true
+}
+# Run only the spend-report cases, on a stand-in store, so a change there is checked without the whole suite.
+if [ "${1:-}" = --spend ]; then spend_cases; exit $?; fi
+# Run only the cost-measure cases, so the result line and the bench record are checked without the whole suite.
+if [ "${1:-}" = --cost-measure ]; then cost_measure_cases "$WS"; exit $?; fi
+# Run only the bench measure cases, so the report's absent-and-zero measures are checked without the whole suite.
+if [ "${1:-}" = --bench-measure ]; then bench_measure_cases "$WS"; exit $?; fi
+# The same cases against the code at a ref, the before-log a fix's new case must fail on.
+if [ "${1:-}" = --spend-before ] || [ "${1:-}" = --cost-measure-before ] || [ "${1:-}" = --bench-measure-before ]; then
+  ref="${2:?usage: selftest.sh $1 <git-ref>}"
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  before_workspace "$ref" "$d/ws"
+  case "$1" in
+    --spend-before) WS="$d/ws"; spend_cases ;;
+    --cost-measure-before) cost_measure_cases "$d/ws" ;;
+    --bench-measure-before) bench_measure_cases "$d/ws" ;;
+  esac
+  exit $?
+fi
+# Run only the review-doc cases, so a change to a pass union is checked without the whole suite.
+if [ "${1:-}" = --review-doc ]; then review_doc_cases "$WS"; exit $?; fi
+# The same cases against the code at a ref, the before-log a fix's new case must fail on.
+if [ "${1:-}" = --review-doc-before ]; then
+  ref="${2:?usage: selftest.sh --review-doc-before <git-ref>}"
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  before_workspace "$ref" "$d/ws"
+  mkdir -p "$d/ws/schema"
+  git -C "$WS" show "$ref:schema/review.json" > "$d/ws/schema/review.json" || { echo "no schema/review.json at $ref"; exit 1; }
+  review_doc_cases "$d/ws"
+  exit $?
+fi
 # Run only the result-format cases: normalize()'s coerced shapes and the repair marker.
 if [ "${1:-}" = --result-format ]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
@@ -2075,8 +3317,17 @@ if [ "${1:-}" = --make-it-yours ]; then make_it_yours_case "${2:-$WS}"; exit $?;
 if [ "${1:-}" = --doctor-browser ]; then exec bash "$WS/scripts/doctor-browser-selftest.sh"; fi
 # Run only the client-requirement cases, so a change there is checked without the whole suite.
 if [ "${1:-}" = --doctor-clients ]; then exec bash "$WS/scripts/doctor-clients-check.sh"; fi
+# Run only the WS_OPENCODE_BIN cases, so a change there is checked without the whole suite.
+if [ "${1:-}" = --opencode-bin ]; then exec bash "$WS/scripts/opencode-bin-check.sh"; fi
+# Run one real builder on another install, in its own XDG prefix and throwaway project (costs a model call).
+if [ "${1:-}" = --opencode-upgrade-smoke ]; then shift; exec bash "$WS/scripts/opencode-upgrade-smoke.sh" "$@"; fi
 # Run only the background-command cases, so a change there is checked without the whole suite.
 if [ "${1:-}" = --bg-check ]; then exec bash "$WS/scripts/bg-check.sh"; fi
+# Run only the ws sessions cases, so a change there is checked without the whole suite. --source <script> runs the same
+# cases against another revision's sessions-list.sh, so they can be shown failing on the code before the change.
+if [ "${1:-}" = --sessions-list ]; then shift; exec bash "$WS/scripts/sessions-list-check.sh" "$@"; fi
+# Run only the ws watch cases, so a change there is checked without the whole suite.
+if [ "${1:-}" = --watch ]; then exec bash "$WS/scripts/watch-check.sh"; fi
 # Run only the security-scan stand-in cases, so a change there is checked without the whole suite.
 if [ "${1:-}" = --security-check ]; then exec bash "$WS/scripts/security-check.sh"; fi
 # Run only the background-research cases, so a change there is checked without the whole suite.
@@ -2094,6 +3345,20 @@ if [ "${1:-}" = --selftest-lock ]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
   selftest_lock_cases "$d"
   exit $?
+fi
+# Run only the merge suite-lock and undo cases, against this worktree or another revision's merge.sh: a ref without
+# the functions has them missing, so the -before form shows the cases failing on the code before the change.
+if [ "${1:-}" = --merge-lock ] || [ "${1:-}" = --merge-lock-before ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  root="$WS"
+  if [ "${1:-}" = --merge-lock-before ]; then
+    ref="${2:?usage: selftest.sh --merge-lock-before <git-ref>}"
+    root="$d/ws"; mkdir -p "$root/projects"
+    cp -a "$WS/bin" "$WS/scripts" "$WS/schema" "$root/"
+    cp "$WS/config.sh" "$WS/VERSION" "$root/"
+    git -C "$WS" show "$ref:scripts/merge.sh" > "$root/scripts/merge.sh" || { echo "no scripts/merge.sh at $ref"; exit 1; }
+  fi
+  merge_lock_cases "$root" "$d/case"; exit $?
 fi
 # Run only the chain-survival case. --chain-resume-parent-group is its tooth: the chain starts in the group that
 # is killed, so the same case must fail.
@@ -2166,11 +3431,12 @@ review_agent_cases() { # <review.sh> <config.sh> <scratch> [<lib.sh>] [<review_m
   local rv="$1" cfg="$2" t="$3" lib="${4:-$WS/scripts/lib.sh}" match="${5:-$WS/scripts/review_match.py}"
   local w="$3/ws" p="$3/proj" slugx x out rc=0 cl oc
   local -a common
-  mkdir -p "$w/scripts/fixtures" "$w/schema" "$w/agents" "$w/lessons" "$w/projects" "$w/plans" "$w/runs" "$t/bin"
+  mkdir -p "$w/bin" "$w/scripts/fixtures" "$w/schema" "$w/agents" "$w/lessons" "$w/projects" "$w/plans" "$w/runs" "$t/bin"
+  cp "$WS/bin/ws" "$w/bin/ws"
   cp "$rv" "$w/scripts/review.sh"
   cp "$cfg" "$w/config.sh"
   cp "$lib" "$w/scripts/lib.sh"
-  for f in precheck.sh claims.sh claims.py test-quality.sh test_quality.py evidence-claims.sh opencode-review.sh opencode_run.py zdr-check.sh lessons-check.py; do
+  for f in precheck.sh claims.sh claims.py test-quality.sh test_quality.py evidence-claims.sh opencode-review.sh opencode_run.py zdr-check.sh lessons-check.py run_cost.py allowance.py transcript.py; do
     cp "$WS/scripts/$f" "$w/scripts/$f"
   done
   cp "$match" "$w/scripts/review_match.py"
@@ -2179,7 +3445,7 @@ review_agent_cases() { # <review.sh> <config.sh> <scratch> [<lib.sh>] [<review_m
   cp "$WS/agents/reviewer.md" "$w/agents/"
   cp "$WS/checklist.md" "$w/"
   cp "$WS/lessons/reviewer.md" "$w/lessons/"
-  chmod +x "$w/scripts/"*.sh
+  chmod +x "$w/bin/ws" "$w/scripts/"*.sh
   printf '<td>DeepSeek V4.1 Flash</td><td>Not used</td><td>0 days*</td><td>Muse Spark 1.3 Contributor</td><td>Yes</td><td>Not ZDR</td><p>DeepSeek: ZDR agreement is renewed monthly. The current agreement is valid through October 31, 2026.</p>' > "$t/go.html"
   p="$t/proj"; mkdir -p "$p"
   git -C "$p" init -q -b main
@@ -2198,6 +3464,12 @@ review_agent_cases() { # <review.sh> <config.sh> <scratch> [<lib.sh>] [<review_m
   printf '#!/bin/sh\n' > "$p/.worktrees/scriptsbr/scripts/thing.sh"
   git -C "$p/.worktrees/scriptsbr" add scripts/thing.sh
   git -C "$p/.worktrees/scriptsbr" -c user.name=t -c user.email=t@t commit -qm scripts
+  git -C "$p" worktree add -q -b agent/mixedbr "$p/.worktrees/mixedbr" main
+  mkdir -p "$p/.worktrees/mixedbr/scripts" "$p/.worktrees/mixedbr/reports"
+  printf '#!/bin/sh\n' > "$p/.worktrees/mixedbr/scripts/thing.sh"
+  printf '# mixed\n' > "$p/.worktrees/mixedbr/reports/mixed.md"
+  git -C "$p/.worktrees/mixedbr" add scripts/thing.sh reports/mixed.md
+  git -C "$p/.worktrees/mixedbr" -c user.name=t -c user.email=t@t commit -qm mixed
   git -C "$p" worktree add -q -b agent/emptybr "$p/.worktrees/emptybr" main
   git -C "$p/.worktrees/emptybr" -c user.name=t -c user.email=t@t commit -q --allow-empty -m empty
   cat > "$t/bin/claude" <<'CL'
@@ -2205,11 +3477,18 @@ review_agent_cases() { # <review.sh> <config.sh> <scratch> [<lib.sh>] [<review_m
 : "${CLAUDE_CALLS:=/dev/null}"
 printf '%s\n' "$*" >> "$CLAUDE_CALLS"
 cat >/dev/null
-printf '%s\n' '{"total_cost_usd":0,"structured_output":{"verdict":"merge","summary":"stand-in","blocking":[],"suggestions":[]}}'
+# A marker created with noclobber lets exactly one concurrent pass fail once, so a retry case is deterministic.
+if [ -n "${CLAUDE_FAIL_ONCE:-}" ] && (set -o noclobber; : > "$CLAUDE_FAIL_ONCE") 2>/dev/null; then
+  echo "stand-in claude pass fails once" >&2; exit 3
+fi
+[ -n "${CLAUDE_FAIL:-}" ] && { echo "stand-in claude pass fails" >&2; exit 3; }
+printf '{"total_cost_usd":%s,"structured_output":{"verdict":"merge","summary":"stand-in","blocking":[],"suggestions":[]}}\n' "${CLAUDE_COST:-0}"
 CL
   cat > "$t/bin/opencode" <<'OC'
 #!/bin/bash
 case " $* " in *" --version "*) echo "1.19.1"; exit 0 ;; esac
+[ -z "${OC_ENV_DUMP:-}" ] || printf 'chat_dir=%s\nchat_workspace=%s\nproject_disable=%s\n' \
+  "${WS_CHAT_DIR:-none}" "${WS_CHAT_WORKSPACE:-none}" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" > "$OC_ENV_DUMP"
 : "${OC_CALLS:=/dev/null}"
 case " $* " in *" --session "*) call=continue ;; *) call=first ;; esac
 printf '%s\n' "$call" >> "$OC_CALLS"
@@ -2282,7 +3561,8 @@ OC
   cp "$t/bin/opencode" "$t/bin-opencode/opencode"
   path_without() { # <client> <dir>
     local client="$1" dest="$2" d f b
-    local -a parts
+    local -a parts links
+    local -A seen=()
     mkdir -p "$dest"
     IFS=: read -r -a parts <<< "$PATH"
     for d in "${parts[@]}"; do
@@ -2291,9 +3571,13 @@ OC
         [ -f "$f" ] && [ -x "$f" ] || continue
         b=${f##*/}
         [ "$b" = "$client" ] && continue
-        [ -e "$dest/$b" ] || ln -s "$f" "$dest/$b"
+        [ -n "${seen[$b]:-}" ] && continue
+        seen[$b]=1
+        links+=("$f")
       done
     done
+    # One ln for every host tool, not one process per file: PATH holds thousands of entries.
+    [ "${#links[@]}" = 0 ] || ln -s -- "${links[@]}" "$dest/"
   }
   path_without opencode "$t/no-opencode-host"
   path_without claude "$t/no-claude-host"
@@ -2310,6 +3594,17 @@ OC
     && [ -f "$w/runs/$slugx/docsonly.opencode-review.json" ] && [ "$(jq -r .verdict "$w/runs/$slugx/docsonly.review.json" 2>/dev/null)" = merge ]; } \
     && echo "a docs-only branch reviews on opencode by default ok" \
     || { echo "docs-only review agent FAILED (exit $x): $out"; rc=1; }
+  # A chat tab exports its folder, workspace and project-config disable into its tool shell. bin/ws review must not
+  # pass any of them to the reviewer, so the run reads the project config instead of the chat path.
+  : > "$oc"; rm -f "$t/review-env"; x=0
+  out=$(env "${common[@]}" WS_CHAT_DIR="$t/chat" WS_CHAT_WORKSPACE="$w" OPENCODE_CONFIG_PROJECT_DISABLE=1 \
+    OC_ENV_DUMP="$t/review-env" "$w/bin/ws" review --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -s "$t/review-env" ] \
+    && grep -qxF 'chat_dir=none' "$t/review-env" \
+    && grep -qxF 'chat_workspace=none' "$t/review-env" \
+    && grep -qxF 'project_disable=none' "$t/review-env"; } \
+    && echo "ws review clears a chat session's folder, workspace and project-config disable from its child ok" \
+    || { echo "ws review chat env FAILED (exit $x): $(cat "$t/review-env" 2>/dev/null)"; echo "$out"; rc=1; }
   # A branch touching scripts/ chooses Claude by itself.
   : > "$cl"; : > "$oc"; x=0
   out=$(env "${common[@]}" "$w/scripts/review.sh" --project "$slugx" scriptsbr 2>&1) || x=$?
@@ -2325,6 +3620,73 @@ OC
     && [ ! -f "$w/runs/$slugx/docsonly.opencode-review.json" ]; } \
     && echo "--agent claude overrides a docs-only branch ok" \
     || { echo "--agent claude override FAILED (exit $x): $out"; rc=1; }
+  # A Claude review shares ws claude's day cap: a cap of 0 refuses before the client is called, and a cap over the
+  # budget lets the same review proceed.
+  rm -f "$w/runs/$slugx/docsonly.review.json" "$w/runs/$slugx/docsonly.review.md"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" WS_CLAUDE_DAY_CAP=0 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 docsonly 2>&1) || x=$?
+  { [ "$x" = 1 ] && [ ! -s "$cl" ] && [ ! -s "$oc" ] && [ ! -e "$w/runs/$slugx/docsonly.review.json" ] \
+    && grep -qF 'Claude spend today $0.0000 plus budget $1 would pass the $0 day cap' <<< "$out"; } \
+    && echo "a Claude review over the day cap is refused before the client starts ok" \
+    || { echo "Claude review day cap FAILED (exit $x): $out"; rc=1; }
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" WS_CLAUDE_DAY_CAP=50 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -s "$cl" ] && [ ! -s "$oc" ] \
+    && [ "$(jq -r .verdict "$w/runs/$slugx/docsonly.review.json" 2>/dev/null)" = merge ]; } \
+    && echo "a Claude review under the day cap proceeds ok" \
+    || { echo "Claude review under day cap FAILED (exit $x): $out"; rc=1; }
+  # Every Claude pass attempt leaves exactly one row in the day-cap ledger: a single pass with its reported cost, a
+  # two-pass review with one row per pass, a failed pass with its budget and unknown-cost, and no row at all for an
+  # OpenCode review. A retried pass leaves the failed attempt's row and the retry's own.
+  local lfile="$w/runs/$slugx/claude-jobs.tsv"
+  rm -f "$lfile"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" CLAUDE_COST=0.0500 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 scriptsbr 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -f "$lfile" ] && [ "$(wc -l < "$lfile")" -eq 1 ] \
+    && [ "$(cut -f3 "$lfile")" = scriptsbr ] && [ "$(cut -f4 "$lfile")" = review ] \
+    && [ "$(cut -f5 "$lfile")" = 0.0500 ] && [ "$(cut -f6 "$lfile")" = ok ]; } \
+    && echo "a single-pass Claude review records one ledger row with its cost ok" \
+    || { echo "single-pass Claude review ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
+  # The preflight reads that row: a cap below the review's cost plus the next budget refuses before the client starts.
+  : > "$cl"; x=0
+  out=$(env "${common[@]}" WS_CLAUDE_DAY_CAP=0.04 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 0.01 docsonly 2>&1) || x=$?
+  { [ "$x" = 1 ] && [ ! -s "$cl" ] \
+    && grep -qF 'Claude spend today $0.0500 plus budget $0.01 would pass the $0.04 day cap' <<< "$out"; } \
+    && echo "the Claude day cap sees a single-pass review's ledger row ok" \
+    || { echo "review spend day cap FAILED (exit $x): $out"; rc=1; }
+  rm -f "$lfile"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" CLAUDE_COST=0.0500 WS_REVIEW_PASSES=2 \
+    "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 scriptsbr 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -f "$lfile" ] && [ "$(wc -l < "$lfile")" -eq 2 ] \
+    && [ "$(cut -f5 "$lfile" | sort -u)" = 0.0500 ] && [ "$(cut -f6 "$lfile" | sort -u)" = ok ]; } \
+    && echo "a two-pass Claude review records one ledger row per pass ok" \
+    || { echo "two-pass Claude review ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
+  rm -f "$lfile"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" CLAUDE_FAIL=1 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 scriptsbr 2>&1) || x=$?
+  { [ "$x" = 2 ] && [ -f "$lfile" ] && [ "$(wc -l < "$lfile")" -eq 1 ] \
+    && [ "$(cut -f4 "$lfile")" = review ] && [ "$(cut -f5 "$lfile")" = 1.0000 ] \
+    && [ "$(cut -f6 "$lfile")" = unknown-cost ]; } \
+    && echo "a failed Claude pass records its budget with unknown-cost ok" \
+    || { echo "failed Claude pass ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
+  rm -f "$lfile" "$t/ledger-retry.mark"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" CLAUDE_COST=0.0500 WS_REVIEW_PASSES=2 CLAUDE_FAIL_ONCE="$t/ledger-retry.mark" \
+    "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 scriptsbr 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -f "$lfile" ] && [ "$(wc -l < "$lfile")" -eq 3 ] \
+    && [ "$(cut -f6 "$lfile" | grep -c '^ok$')" -eq 2 ] \
+    && [ "$(cut -f6 "$lfile" | grep -c '^unknown-cost$')" -eq 1 ] \
+    && [ "$(awk -F '\t' '$6 == "unknown-cost" { print $5 }' "$lfile")" = 1.0000 ] \
+    && grep -q 'pass .* failed; retrying it once' <<< "$out"; } \
+    && echo "a retried Claude pass records the failed attempt and the retry as two rows ok" \
+    || { echo "retried Claude pass ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
+  rm -f "$lfile"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" "$w/scripts/review.sh" --project "$slugx" --agent opencode --budget 1 docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -s "$oc" ] && [ ! -s "$cl" ] && [ ! -f "$lfile" ]; } \
+    && echo "an OpenCode review records no Claude ledger row ok" \
+    || { echo "OpenCode review ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
   # WS_REVIEW_AGENT=claude overrides the docs-only choice.
   rm -f "$w/runs/$slugx/docsonly.opencode-review.json"
   : > "$cl"; : > "$oc"; x=0
@@ -2379,17 +3741,52 @@ OC
     && echo "an invalid review is fixed by one continue ok" \
     || { echo "opencode review continue FAILED (exit $x): $out (calls: $(cut -d' ' -f1 "$oc" | paste -sd,))"; rc=1; }
   # One pass (the default) makes one call and records passes: 1, with no per-pass files.
-  local rj="$w/runs/$slugx/docsonly.review" p1 p2 c1 c2
+  local rj="$w/runs/$slugx/docsonly.review" mrj="$w/runs/$slugx/mixedbr.review" p1 p2 c1 c2 dflt_calls dflt_passes xd xm
   : > "$cl"; : > "$oc"; x=0
   out=$(env "${common[@]}" "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
   { [ "$x" = 0 ] && [ "$(wc -l < "$oc")" -eq 1 ] && [ "$(jq -r '.passes' "$rj.json" 2>/dev/null)" = 1 ] \
     && [ "$(jq -r '.summary' "$rj.json" 2>/dev/null)" = stand-in ] && [ ! -e "$rj.pass1.json" ] && [ ! -e "$rj.pass1.json.raw" ]; } \
     && echo "a one-pass review writes one record and no pass files ok" \
     || { echo "one-pass review FAILED (exit $x): $out"; rc=1; }
-  # WS_REVIEW_PASSES=2: two fresh calls, each pass kept, and a union of their findings under the strictest verdict.
+  # A docs-only branch reviews once even when WS_REVIEW_PASSES asks for two: one record, no pass2 files, and the line
+  # that says why.
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=perpass \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$(wc -l < "$oc")" -eq 1 ] && [ "$(jq -r '.passes' "$rj.json" 2>/dev/null)" = 1 ] \
+    && [ ! -e "$rj.pass1.json" ] && [ ! -e "$rj.pass2.json" ] && [ ! -e "$rj.pass2.json.raw" ] \
+    && grep -q '^ws: docs-only branch: one review pass$' <<< "$out"; } \
+    && echo "a docs-only branch reviews once when WS_REVIEW_PASSES is 2 ok" \
+    || { echo "docs-only one-pass default FAILED (exit $x): $out (calls: $(wc -l < "$oc"); record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
+  # An explicit --passes 2 wins on a docs-only branch: the same branch runs one by default and two when asked.
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  dflt_calls=$(wc -l < "$oc"); dflt_passes=$(jq -r '.passes' "$rj.json" 2>/dev/null || true); xd=$x
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
+  : > "$oc"; x=0
+  out2=$(env "${common[@]}" WS_REVIEW_PASSES=2 "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
+  { [ "$xd" = 0 ] && [ "$x" = 0 ] && [ "$dflt_calls" = 1 ] && [ "$dflt_passes" = 1 ] \
+    && [ "$(wc -l < "$oc")" -eq 2 ] && [ "$(jq -r '.passes' "$rj.json" 2>/dev/null)" = 2 ] \
+    && [ -s "$rj.pass2.json" ]; } \
+    && echo "an explicit --passes 2 overrides the docs-only one-pass default ok" \
+    || { echo "docs-only --passes override FAILED (exit $xd/$x): default=[$out] explicit=[$out2] (calls: $(wc -l < "$oc"); record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
+  # A branch changing one script and one .md is code: it keeps WS_REVIEW_PASSES=2, where a docs-only branch runs once.
+  rm -f "$mrj.json" "$mrj.md"; rm -f "$mrj".pass*
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 "$w/scripts/review.sh" --project "$slugx" --agent opencode mixedbr 2>&1) || x=$?
+  xm=$x
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
+  : > "$oc"; x=0
+  out2=$(env "${common[@]}" WS_REVIEW_PASSES=2 "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  { [ "$xm" = 0 ] && [ "$x" = 0 ] && [ "$(jq -r '.passes' "$mrj.json" 2>/dev/null)" = 2 ] && [ -s "$mrj.pass2.json" ] \
+    && [ "$(wc -l < "$oc")" -eq 1 ] && [ "$(jq -r '.passes' "$rj.json" 2>/dev/null)" = 1 ]; } \
+    && echo "a mixed branch keeps the configured pass count while a docs-only branch runs once ok" \
+    || { echo "mixed pass count FAILED (exit $xm/$x): mixed=[$out] docs=[$out2] (record: $(cat "$mrj.json" 2>/dev/null))"; rc=1; }
+  # --passes 2: two fresh calls, each pass kept, and a union of their findings under the strictest verdict.
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" OC_REVIEW_STUB=perpass \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   p1="$rj.pass1.json"; p2="$rj.pass2.json"
   c1=$(grep '"type":"result"' "$p1.raw" 2>/dev/null | tail -1 | jq -r '.total_cost_usd' 2>/dev/null || true)
   c2=$(grep '"type":"result"' "$p2.raw" 2>/dev/null | tail -1 | jq -r '.total_cost_usd' 2>/dev/null || true)
@@ -2411,8 +3808,8 @@ OC
   local ov="$t/overlap"
   rm -rf "$ov"; mkdir -p "$ov"
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=overlap "OC_OVERLAP_DIR=$ov" \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=overlap "OC_OVERLAP_DIR=$ov" \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   s1=$(cat "$ov/pass1.start" 2>/dev/null || true); e1=$(cat "$ov/pass1.end" 2>/dev/null || true)
   s2=$(cat "$ov/pass2.start" 2>/dev/null || true); e2=$(cat "$ov/pass2.end" 2>/dev/null || true)
   { [ "$x" = 1 ] && [ -n "$s1" ] && [ -n "$e1" ] && [ -n "$s2" ] && [ -n "$e2" ] \
@@ -2438,8 +3835,8 @@ OC
   # A failing pass stops the review with exit 2 and writes no union record.
   rm -f "$rj.json" "$rj.md"
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=passfail \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=passfail \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 2 ] && grep -q 'pass 2 of 2 failed; no union written' <<< "$out" \
     && [ -s "$rj.pass1.json" ] && [ ! -e "$rj.json" ]; } \
     && echo "a failing pass exits 2 with no union ok" \
@@ -2447,31 +3844,31 @@ OC
   # A pass that fails once is retried after the others finish, and the union is written.
   rm -f "$rj.json" "$rj.md" "$t/flaky.mark"
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=passflaky "OC_FLAKY_MARK=$t/flaky.mark" \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=passflaky "OC_FLAKY_MARK=$t/flaky.mark" \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 0 ] && grep -q 'pass 2 failed; retrying it once' <<< "$out" \
     && [ "$(jq -r '.verdict' "$rj.json" 2>/dev/null)" = merge ]; } \
     && echo "a pass that fails once is retried and the union is written ok" \
     || { echo "pass retry FAILED (exit $x): $out (record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
   # Two passes naming two different blocking faults 2 lines apart: both survive the union, under the stricter verdict.
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=faultsdiffer \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=faultsdiffer \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 1 ] && [ "$(jq -r '.verdict' "$rj.json")" = do-not-merge ] \
     && [ "$(jq -c '[.blocking[] | "\(.file):\(.line)"]' "$rj.json")" = '["a.txt:10","a.txt:12"]' ]; } \
     && echo "two different blocking faults within 5 lines both survive the union ok" \
     || { echo "different-fault union FAILED (exit $x): $out (record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
   # The same blocking fault worded differently 2 lines apart: one survives.
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=faultssame \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=faultssame \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 1 ] && [ "$(jq -c '[.blocking[] | "\(.file):\(.line)"]' "$rj.json")" = '["a.txt:10"]' ]; } \
     && echo "the same blocking fault worded differently within 5 lines collapses to one ok" \
     || { echo "same-fault union FAILED (exit $x): $out (record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
   # A blocking finding in the first pass and its suggestion twin in the second: one blocking entry, no suggestion.
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_REVIEW_STUB=faulttwin \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_REVIEW_STUB=faulttwin \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 1 ] && [ "$(jq -c '[.blocking[] | "\(.file):\(.line)"]' "$rj.json")" = '["a.txt:10"]' ] \
     && [ "$(jq -c '[.suggestions[] | "\(.file):\(.line)"]' "$rj.json")" = '[]' ]; } \
     && echo "a blocking finding drops its suggestion twin ok" \
@@ -2495,7 +3892,7 @@ OC
     && echo "a one-pass review passes --variant low to opencode run ok" \
     || { echo "review variant one-pass FAILED (exit $x): $out (variants: $(paste -sd, "$vn"))"; rc=1; }
   : > "$vn"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_VARIANTS="$vn" "$w/scripts/review.sh" --project "$slugx" --agent opencode --variant high docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_VARIANTS="$vn" "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 --variant high docsonly 2>&1) || x=$?
   { [ "$x" = 0 ] && [ "$(paste -sd, "$vn")" = high,high ]; } \
     && echo "both passes of a two-pass review pass --variant high to opencode run ok" \
     || { echo "review variant two-pass FAILED (exit $x): $out (variants: $(paste -sd, "$vn"))"; rc=1; }
@@ -2582,8 +3979,8 @@ RAWSTUB
   # (c) A retried pass writes its own raw and err files, keeps the attempt's log intact, and takes the retry's review.
   rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
   : > "$cl"; : > "$oc"; x=0
-  out=$(env "${common[@]}" WS_REVIEW_PASSES=2 OC_RAW_FIXTURES="$fx/c" \
-    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  out=$(env "${common[@]}" OC_RAW_FIXTURES="$fx/c" \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 docsonly 2>&1) || x=$?
   { [ "$x" = 0 ] && grep -q 'pass 2 failed; retrying it once (raw: .*pass2\.retry1\.json\.raw; err: .*pass2\.retry1\.err)' <<< "$out" \
     && [ -s "$rj.pass2.retry1.json.raw" ] && [ -e "$rj.pass2.retry1.err" ] \
     && cmp -s "$rj.pass2.json.raw" "$fx/c/pass2.raw" \
@@ -2599,6 +3996,58 @@ RAWSTUB
   { [ "$x" = 2 ] && grep -q 'review failed: stand-in server error' <<< "$out" && [ ! -e "$rj.json" ]; } \
     && echo "a review log with no review still fails the pass ok" \
     || { echo "review log without a review FAILED (exit $x): $out"; rc=1; }
+  # (e) A pass whose log carries token classes but no stored cost is priced from those classes. Each pass is $5 at
+  # this price table, and the union's summed estimate keeps the ~ the one-pass line prints.
+  mkdir -p "$fx/e"
+  estimate_raw() { # <summary>
+    printf '{"type":"step_finish","sessionID":"ses_est","part":{"tokens":{"input":1000000,"output":1000000,"reasoning":1000000,"cache":{"read":1000000,"write":1000000}}}}\n'
+    printf '{"type":"result","agent":"opencode","model":"test/priced","structured_output":{"verdict":"merge","summary":"%s","blocking":[],"suggestions":[]},"result":"%s review"}\n' "$1" "$1"
+  }
+  estimate_raw first > "$fx/e/pass1.raw"
+  estimate_raw second > "$fx/e/pass2.raw"
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" OC_RAW_FIXTURES="$fx/e" WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES='test/priced=1,1,1,1,1' \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode --passes 2 --budget 4 docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ "$(jq -r '.passes' "$rj.json" 2>/dev/null)" = 2 ] \
+    && [ "$(jq -r '.total_cost_usd == 10' "$rj.json" 2>/dev/null)" = true ] \
+    && [ "$(jq -r '.cost_estimated' "$rj.json" 2>/dev/null)" = true ] \
+    && grep -q '^cost=~\$10\.0  reviewed_sha=' "$rj.md"; } \
+    && echo "a two-pass review priced from token classes marks the summed cost with ~ ok" \
+    || { echo "two-pass review estimate FAILED (exit $x): $out (record: $(cat "$rj.json" 2>/dev/null))"; rc=1; }
+  # (f) A stored total_cost_usd of 0 is not a measured cost: the review prices the pass's token classes and marks the
+  # estimate ~, never $0. A Claude pass that reports 0 keeps that 0 in the day-cap ledger (status ok) rather than the
+  # budget/unknown-cost fallback the display takes when the raw carries no token classes.
+  mkdir -p "$fx/f"
+  stored_zero_raw() { # <summary>
+    printf '{"type":"step_finish","sessionID":"ses_zero","part":{"tokens":{"input":1000000,"output":1000000,"reasoning":1000000,"cache":{"read":1000000,"write":1000000}}}}\n'
+    printf '{"type":"result","agent":"opencode","total_cost_usd":0,"model":"test/priced","structured_output":{"verdict":"merge","summary":"%s","blocking":[],"suggestions":[]},"result":"%s review"}\n' "$1" "$1"
+  }
+  stored_zero_raw storedzero > "$fx/f/one.raw"
+  rm -f "$rj.json" "$rj.md"; rm -f "$rj".pass*
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" OC_RAW_FIXTURES="$fx/f" WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES='test/priced=1,1,1,1,1' \
+    "$w/scripts/review.sh" --project "$slugx" --agent opencode docsonly 2>&1) || x=$?
+  { [ "$x" = 0 ] && grep -q '^cost=~\$5\.0  reviewed_sha=' "$rj.md" && ! grep -q '^cost=\$0' "$rj.md"; } \
+    && echo "a stored cost of 0 is priced from token classes, not printed as \$0 ok" \
+    || { echo "stored zero review cost FAILED (exit $x): $out (review: $(cat "$rj.md" 2>/dev/null))"; rc=1; }
+  rm -f "$lfile"
+  : > "$cl"; : > "$oc"; x=0
+  out=$(env "${common[@]}" CLAUDE_COST=0 "$w/scripts/review.sh" --project "$slugx" --agent claude --budget 1 scriptsbr 2>&1) || x=$?
+  { [ "$x" = 0 ] && [ -f "$lfile" ] && [ "$(wc -l < "$lfile")" -eq 1 ] \
+    && [ "$(cut -f5 "$lfile")" = 0.0000 ] && [ "$(cut -f6 "$lfile")" = ok ] \
+    && grep -q '^cost=? (unmeasured: no token classes)' "$w/runs/$slugx/scriptsbr.review.md" \
+    && ! grep -q '^cost=\$0' "$w/runs/$slugx/scriptsbr.review.md"; } \
+    && echo "a Claude pass reporting 0 keeps 0.0000 ok in the ledger and prints ? not \$0 ok" \
+    || { echo "stored zero Claude ledger FAILED (exit $x): $out (ledger: $(cat "$lfile" 2>/dev/null))"; rc=1; }
+  # A pass cost file written before the estimate line keeps reading as a reported cost, not an estimate.
+  oldcost="$t/old.cost"; oldreview="$t/old.review.json"
+  printf '0.05\n' > "$oldcost"
+  printf '{"verdict":"merge","summary":"old","blocking":[],"suggestions":[]}\n' > "$oldreview"
+  oldso=$(python3 -I "$w/scripts/review_match.py" union "$oldreview" "$(cat "$oldcost")") || true
+  { [ "$(jq -r '.total_cost_usd' <<< "$oldso")" = 0.05 ] && [ "$(jq -r '.cost_estimated' <<< "$oldso")" = false ]; } \
+    && echo "a one-line pass cost file still reads as a reported cost ok" \
+    || { echo "old pass cost file FAILED: $oldso"; rc=1; }
   return "$rc"
 }
 # Run only the review-agent cases against the worktree's own scripts.
@@ -2820,6 +4269,100 @@ TQWTEST
     || { echo "review prompt section removal FAILED (exit $x):"; echo "$out" | head -40; fails=$((fails + 1)); }
   return "$fails"
 }
+# The precheck citation cases in their own scratch workspace: a sound cite and one within 2 lines are not flagged;
+# a cite past the end, an identifier 40 lines away, a path that is not in the branch and a bare cite that does not
+# resolve are; a cite to a URL or a vendored or evidence file is skipped instead; a cited file ending in a blank line
+# keeps its true last line; and at most five citing files are flagged, the worst past-end overage first. <source-root>
+# holds scripts/ and config.sh; <scratch> is a fresh directory. Prints one ok line per scenario and returns 1 when any
+# fails.
+precheck_citation_cases() { # <source-root> <scratch>
+  local src="$1" t="$2" w="$2/ws" p="$2/proj" slugx out fails=0 conf wt i n
+  mkdir -p "$w/scripts" "$w/projects" "$w/plans" "$w/runs" "$w/agents" "$w/lessons" "$t"
+  cp -a "$src/scripts/." "$w/scripts/"
+  cp "$src/config.sh" "$w/config.sh"
+  cp "$src/checklist.md" "$w/checklist.md"
+  chmod +x "$w/scripts/"*.sh
+  p="$t/proj"; mkdir -p "$p"
+  git -C "$p" init -q -b main
+  printf '.worktrees\n.ws-evidence\n' > "$p/.git/info/exclude"
+  printf 'base\n' > "$p/base.txt"
+  git -C "$p" add base.txt
+  git -C "$p" -c user.name=t -c user.email=t@t commit -qm base
+  slugx=$(basename "$p" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
+  conf="$w/projects/$slugx.conf"
+  printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$p" > "$conf"
+  wt="$p/.worktrees/cite"
+  git -C "$p" worktree add -q -b agent/cite "$wt" main
+  mkdir -p "$wt/scripts" "$wt/docs"
+  { for i in $(seq 1 499); do printf '# line %s\n' "$i"; done
+    printf 'derive_tools() { echo ok; }\n'
+    for i in $(seq 501 620); do printf '# line %s\n' "$i"; done
+  } > "$wt/scripts/cited.sh"
+  # Three lines, the last one blank: the raw line count is 3, while one taken from a trailing-newline-stripped
+  # variable is 2.
+  printf 'first\nsecond\n\n' > "$wt/scripts/trailing.sh"
+  # Sound cite, past the end, 40 lines away, within 2 lines, a cite to a file ending in a blank line, and a bare cite
+  # whose path does not resolve: the identifier is the same in the first four.
+  printf 'See `scripts/cited.sh:%s` for `derive_tools`.\n' 500 999 460 498 > "$wt/docs/citation.md"
+  printf 'See `scripts/trailing.sh:3`.\nSee `README.md:999`.\n' >> "$wt/docs/citation.md"
+  # The path check keeps flagging a backtick path that is not in the branch.
+  printf 'See `docs/nope/missing.%s`.\n' md >> "$wt/docs/citation.md"
+  # A cite to a URL, a vendored file or an evidence file is deliberately not resolved. The vendored and evidence
+  # files exist, so the plain path check cannot be what keeps them out of a FLAG.
+  mkdir -p "$wt/vendor/lib" "$wt/.ws-evidence"
+  printf '#!/bin/sh\necho vendored\n' > "$wt/vendor/lib/tool.sh"
+  printf 'first\nsecond\n' > "$wt/.ws-evidence/run.log"
+  printf 'See `vendor/lib/tool.sh:2`, `.ws-evidence/run.log:2` and `https://example.com/x.sh:10`.\n' >> "$wt/docs/citation.md"
+  # A path in a skipped tree is not reported missing by the path check either, even when no such file exists: the
+  # citation check treats the tree as deliberately excluded, not as a product path the branch failed to add.
+  printf 'See `.ws-evidence/scratch/x.py:3`.\n' >> "$wt/docs/citation.md"
+  printf 'See `vendor/x.js:2`, `node_modules/pkg/index.js:4`, `third_party/x.py:1`, `third-party/y.py:2` and `.venv/lib/z.py:3`.\n' >> "$wt/docs/citation.md"
+  git -C "$wt" add -A
+  git -C "$wt" -c user.name=t -c user.email=t@t commit -qm "citations"
+  out=$("$w/scripts/precheck.sh" --project "$slugx" --worktree "$wt" cite 2>&1) && x=0 || x=$?
+  { [ "$x" = 1 ] && grep -qF 'FLAG  rule 4: docs/citation.md:2 cites scripts/cited.sh:999, which has 620 lines' <<< "$out"; } \
+    && echo "precheck flags a cite past the end with the real line count ok" \
+    || { echo "precheck past-end cite FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && grep -qF 'docs/citation.md:3 cites scripts/cited.sh:460 for derive_tools, which is not within 3 lines of it' <<< "$out"; } \
+    && echo "precheck flags an identifier 40 lines away from the cited range ok" \
+    || { echo "precheck stale identifier FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && ! grep -qF 'docs/citation.md:1 ' <<< "$out" && ! grep -qF 'docs/citation.md:4 ' <<< "$out" \
+    && ! grep -qF 'docs/citation.md:5 ' <<< "$out"; } \
+    && echo "precheck keeps a sound cite, a near cite and a cite to a file ending in a blank line unflagged ok" \
+    || { echo "precheck sound cite FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && grep -qF 'FLAG  rule 4: paths named in added lines that are not in the branch: docs/nope/missing.md' <<< "$out"; } \
+    && echo "precheck flags a backticked path that is not in the branch ok" \
+    || { echo "precheck missing path FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && grep -qF 'docs/citation.md:6 cites README.md:999, which is not in the branch' <<< "$out"; } \
+    && echo "precheck flags a cite whose path cannot be resolved ok" \
+    || { echo "precheck unresolved cite FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && ! grep -q 'citation.md:8' <<< "$out"; } \
+    && echo "precheck keeps a cite to a skipped URL, vendor or evidence path unflagged ok" \
+    || { echo "precheck skipped cite FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] && ! grep -qF '.ws-evidence/scratch/x.py' <<< "$out" && ! grep -qF 'vendor/x.js' <<< "$out" \
+    && ! grep -qF 'node_modules/pkg/index.js' <<< "$out" && ! grep -qF 'third_party/x.py' <<< "$out" \
+    && ! grep -qF 'third-party/y.py' <<< "$out" && ! grep -qF '.venv/lib/z.py' <<< "$out"; } \
+    && echo "precheck keeps a missing path in a skipped tree unflagged ok" \
+    || { echo "precheck skipped missing path FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  { [ "$x" = 1 ] \
+    && grep -qE '^FLAG  rule 4: docs/citation\.md:2 cites .*; docs/citation\.md:3 cites .*; docs/citation\.md:6 cites ' <<< "$out"; } \
+    && echo "precheck groups one citing file's cite findings on a single FLAG line ok" \
+    || { echo "precheck cite grouping FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  # Six more citing files, each past the end by a different amount: over-700 is the least severe and must be the one
+  # dropped by the five-file cap, while over-900 is the fifth worst and stays.
+  for n in 700 800 900 950 970 990; do
+    printf 'See `scripts/cited.sh:%s` for `derive_tools`.\n' "$n" > "$wt/docs/over-$n.md"
+  done
+  git -C "$wt" add -A
+  git -C "$wt" -c user.name=t -c user.email=t@t commit -qm "more citations"
+  out=$("$w/scripts/precheck.sh" --project "$slugx" --worktree "$wt" cite 2>&1) && x=0 || x=$?
+  { [ "$x" = 1 ] && [ "$(grep -cE '^FLAG  rule 4: .*cites ' <<< "$out")" = 5 ] \
+    && grep -q '^FLAG  rule 4: docs/citation.md:2 cites' <<< "$out" \
+    && grep -qF 'docs/over-900.md:1 cites' <<< "$out" && ! grep -qF 'docs/over-800.md' <<< "$out"; } \
+    && echo "precheck prints one FLAG per citing file, worst first, capped at five ok" \
+    || { echo "precheck cite cap FAILED (exit $x):"; echo "$out"; fails=$((fails + 1)); }
+  return "$fails"
+}
 # The claims cases in their own scratch workspace: a comment and a docstring that make a claim, a claim in a test
 # file that must be skipped, a prose line that makes none, and a branch that adds no prose. <source-root> holds
 # scripts/, config.sh, agents/, lessons/ and checklist.md; <scratch> is a fresh directory. Prints one ok line per
@@ -2870,6 +4413,23 @@ CLMTEST
     || { echo "claims comment and docstring FAILED:"; echo "$out"; fails=$((fails + 1)); }
   base=$(git -C "$wt" rev-parse HEAD)
   mkdir -p "$wt/docs"
+  printf '%s\n' \
+    'the array holds 69 entries.' \
+    'The array is filled before the render starts.' \
+    'The batch covers 5 of 9 cases.' \
+    'The list has three tables.' \
+    'The analysis covers the result.' \
+    'One analysis shows the pattern.' > "$wt/docs/count.md"
+  ct_commit "$wt" "a prose count"
+  out=$(ct_run "$wt" "$base" claims)
+  { grep -q '^docs/count.md:1: the array holds 69 entries\.$' <<< "$out" \
+    && grep -q '^docs/count.md:3: The batch covers 5 of 9 cases\.$' <<< "$out" \
+    && grep -q '^docs/count.md:4: The list has three tables\.$' <<< "$out" \
+    && ! grep -q 'The array is filled before' <<< "$out" && ! grep -q 'analysis' <<< "$out"; } \
+    && echo "claims lists a numeral, an N of M and a spelled count, and skips non-count prose and singulars ending -is ok" \
+    || { echo "claims count FAILED:"; echo "$out"; fails=$((fails + 1)); }
+  base=$(git -C "$wt" rev-parse HEAD)
+  mkdir -p "$wt/docs"
   printf 'The renderer reads the disk when the cache is warm.\n' > "$wt/docs/notes.md"
   ct_commit "$wt" "prose with no claim word"
   out=$(ct_run "$wt" "$base" claims)
@@ -2895,15 +4455,18 @@ CLMTEST
   git -C "$p" worktree add -q -b agent/claimscap "$capwt" main
   mkdir -p "$capwt/scripts"
   { printf '# Only when %s does it count.\n' "$(printf 'x%.0s' {1..300})"
-    for i in {2..25}; do printf '# Only when item %s runs does it count.\n' "$i"; done
+    for i in 2 3; do printf '# Only when item %s runs does it count.\n' "$i"; done
+    for i in {10..33}; do printf '# The list holds %s items.\n' "$i"; done
   } > "$capwt/scripts/many.sh"
-  ct_commit "$capwt" "25 claim lines, one of them long"
+  ct_commit "$capwt" "three scope lines and 24 count lines, one of them long"
   out=$(ct_run "$capwt" "$(git -C "$p" rev-parse main)" claimscap)
   { [ "$(grep -c '^scripts/many.sh:' <<< "$out")" = 20 ] \
     && [ "$(awk 'length > 200' <<< "$out" | wc -l)" = 0 ] \
-    && [ "$(awk 'NR == 1 {print length}' <<< "$out")" = 200 ]; } \
-    && echo "claims stops at 20 candidates and cuts each line at 200 characters ok" \
-    || { echo "claims cap and line length FAILED:"; echo "$out" | head -5; fails=$((fails + 1)); }
+    && [ "$(awk 'NR == 1 {print length}' <<< "$out")" = 200 ] \
+    && [ "$(head -3 <<< "$out" | grep -c 'Only when')" = 3 ] \
+    && [ "$(tail -n +4 <<< "$out" | grep -c 'items')" = 17 ]; } \
+    && echo "claims caps a mixed scope and count run at 20, scope first, and cuts each line at 200 characters ok" \
+    || { echo "claims cap, order and line length FAILED:"; echo "$out" | head -5; fails=$((fails + 1)); }
   printf '# review prompt task\n\n**Track: light.**\n\n## Done when\n- the branch is reviewed\n' > "$t/task.md"
   mkdir -p "$w/runs/$slugx"
   printf 'task=%s\n' "$t/task.md" > "$w/runs/$slugx/claims.task.txt"
@@ -3041,6 +4604,12 @@ evidence_claims_cases() { # <source-root> <scratch>
     || { echo "review prompt evidence-claim removal FAILED (exit $x):"; echo "$out" | head -40; fails=$((fails + 1)); }
   return "$fails"
 }
+# Run only the precheck citation cases against the worktree's own scripts.
+if [ "${1:-}" = --precheck-citations ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  precheck_citation_cases "$WS" "$d/case"
+  exit $?
+fi
 # Run only the claims cases against the worktree's own scripts.
 if [ "${1:-}" = --claims ]; then
   d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
@@ -3143,6 +4712,20 @@ if [ "${1:-}" = --usage-limit-before ]; then
   usage_limit_cases "$d" || exit 1
   exit 0
 fi
+# Run only the chain fix-branch merge cases, against this worktree or another revision's chain.sh, so the skip rule
+# can be shown failing on the code before it: scripts/selftest.sh --chain-fix-merge-before <git-ref>.
+if [ "${1:-}" = --chain-fix-merge ] || [ "${1:-}" = --chain-fix-merge-before ]; then
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  root="$WS"
+  if [ "${1:-}" = --chain-fix-merge-before ]; then
+    ref="${2:?usage: selftest.sh --chain-fix-merge-before <git-ref>}"
+    root="$d/ws"; mkdir -p "$root"
+    cp -a "$WS/bin" "$WS/scripts" "$WS/lessons" "$root/"
+    cp "$WS/config.sh" "$WS/VERSION" "$WS/checklist.md" "$root/"
+    git -C "$WS" show "$ref:scripts/chain.sh" > "$root/scripts/chain.sh" || { echo "no scripts/chain.sh at $ref"; exit 1; }
+  fi
+  chain_fix_merge_cases "$root"; exit $?
+fi
 # Run only the Claude daily-cap cases against another revision's scripts, so a change can be shown failing on
 # the code before it: scripts/selftest.sh --claude-cap-before <git-ref>.
 if [ "${1:-}" = --claude-cap-before ]; then
@@ -3199,8 +4782,8 @@ unset WS_RUN_GRANTS WS_RUN_DENY
 # second instead of ten, and a long wait still ends at its own deadline because bin/ws scales its poll count.
 export WS_WAIT_POLL=0.1 WS_CHAIN_POLL=0.1
 for f in "$WS"/bin/ws "$WS"/scripts/*.sh; do bash -n "$f" && echo "syntax ok  ${f#"$WS"/}"; done
-# The lock's own cases run before the body, on a scratch lock file.
-SL=$(mktemp -d); selftest_lock_cases "$SL" || { rm -rf "$SL"; exit 1; }; rm -rf "$SL"
+# The lock's own cases, and the merge's suite-lock and undo cases, run on their own fixture repos and scratch lock
+# files in the background group started below, beside the body rather than before it.
 # scripts/selftest.sh is left out of shellcheck: on it shellcheck needs 3.6 GB and is OOM-killed at the 4 GB builder cap.
 shellcheck_targets=("$WS"/bin/ws)
 for f in "$WS"/scripts/*.sh; do [ "$f" = "$WS/scripts/selftest.sh" ] || shellcheck_targets+=("$f"); done
@@ -3298,14 +4881,16 @@ jq -e '.share == "disabled"
   and (.instructions | index("lessons/orchestrator.md"))
   and (.instructions | index("lessons/orchestrator.local.md"))' "$WS/opencode.json" >/dev/null \
   && echo "opencode.json loads the private preferences and lessons ok" || { echo "opencode.json FAILED"; exit 1; }
-T=$(mktemp -d); OC=$(mktemp -d); TT=$(mktemp -d); TQ=$(mktemp -d); slug=$(basename "$T" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
+# The suite's project slug must not start with tmp-: the Claude spend reader drops runs/tmp-* as scratch litter,
+# while this project's ledger is real spend the cap cases check. A distinct mktemp prefix keeps the two apart.
+T=$(mktemp -d "${TMPDIR:-/tmp}/cg-suite.XXXXXX"); OC=$(mktemp -d); TT=$(mktemp -d); TQ=$(mktemp -d); slug=$(basename "$T" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
 # Every chain test arms a persistent watchdog timer. Its unit files go under this suite's scratch, never the real
 # user unit directory, where a test slug would keep firing after its runs directory is gone.
 export WS_WAKE_UNIT_DIR="$T/wake-units"
 # Every background check is a subtree, so cleanup signals each tree rather than only its wrapper.
 kill_par_tree() { local pid; for pid in "${par_pids[@]}"; do kill_tree "$pid"; done; }
 # Cleanup runs on every exit (a failed check, a kill, a crash), so the scratch project never outlives the test.
-trap '[ -n "${srvpid:-}" ] && kill "$srvpid" 2>/dev/null; [ -n "${par_pids[*]:-}" ] && kill_par_tree || true; rm -rf "$T" "$OC" "$TT" "$TQ" "$PD" "$WS/plans/$slug" "$WS/runs/$slug" "$WS/plans/$slug-b" "$WS/runs/$slug-b" "$WS/plans/$slug-t" "$WS/runs/$slug-t" "$WS/plans/$slug-p" "$WS/runs/$slug-p" "$WS/plans/$slug-oc2" "$WS/runs/$slug-oc2" "$WS/plans/$slug-x" "$WS/runs/$slug-x"; rm -f "$WS/projects/$slug.conf" "$WS/projects/$slug-b.conf" "$WS/projects/$slug-t.conf" "$WS/projects/$slug-p.conf" "$WS/projects/$slug-oc2.conf" "$WS/projects/$slug-x.conf"; [ -n "${TTslug:-}" ] && rm -rf "$WS/plans/$TTslug" "$WS/runs/$TTslug" && rm -f "$WS/projects/$TTslug.conf"' EXIT
+trap '[ -n "${srvpid:-}" ] && kill "$srvpid" 2>/dev/null; [ -n "${par_pids[*]:-}" ] && kill_par_tree || true; rm -rf "$T" "$OC" "$TT" "$TQ" "$PD" "$WS/plans/$slug" "$WS/runs/$slug" "$WS/plans/$slug-b" "$WS/runs/$slug-b" "$WS/plans/$slug-t" "$WS/runs/$slug-t" "$WS/plans/$slug-p" "$WS/runs/$slug-p" "$WS/plans/$slug-oc2" "$WS/runs/$slug-oc2" "$WS/plans/$slug-x" "$WS/runs/$slug-x" "$WS/plans/$slug-pj" "$WS/runs/$slug-pj"; rm -f "$WS/projects/$slug.conf" "$WS/projects/$slug-b.conf" "$WS/projects/$slug-t.conf" "$WS/projects/$slug-p.conf" "$WS/projects/$slug-oc2.conf" "$WS/projects/$slug-x.conf" "$WS/projects/$slug-pj.conf"; [ -n "${TTslug:-}" ] && rm -rf "$WS/plans/$TTslug" "$WS/runs/$TTslug" && rm -f "$WS/projects/$TTslug.conf"' EXIT
 # The handler above, kept so the end of the suite can show no case replaced it (bash keeps only the last EXIT trap).
 cleanup_trap=$(trap -p EXIT)
 # A signal that terminates the shell by default skips the EXIT trap, so turn each into an exit: the cleanup above
@@ -3548,11 +5133,23 @@ d_deny_built=$( (eval "$deny_block"; printf '%s\n' "${#interpreter_deny[@]}") )
 # The intention map keeps step with the tree: every path docs/make-it-yours.md names in backticks exists, so a moved
 # file is renamed there in the same change instead of the guide going stale.
 make_it_yours_case "$WS" || exit 1
+# Cold start lists the project's worktrees from git, not from the .worktrees/ directory: a stray directory prints no
+# line and a registered worktree keeps its line. The fixture repository keeps every path out of this workspace's own
+# .worktrees/.
+CSW=$(mktemp -d); cold_start_worktree_cases "$WS" "$CSW" || { rm -rf "$CSW"; exit 1; }; rm -rf "$CSW"
 # Cold start suggests the command for a plan with more than one In flight block.
 printf '# suggest\n\n**In flight right now (new):** a\n\n**In flight right now (old):** b\n' > "$WS/plans/$slug/archive-suggest.md"
 cs=$("$WS/scripts/cold-start.sh" "$slug" 2>&1 || true); grep -q 'ws archive-inflight' <<< "$cs" \
   && echo "cold start suggests archive-inflight ok" || { echo "cold start archive suggestion FAILED"; exit 1; }
 rm -f "$WS/plans/$slug/archive-suggest.md"
+# The archive and task files are not archived, so their many blocks must not warn: archive-inflight skips them.
+mkdir -p "$WS/plans/$slug"
+printf '# history\n\n**In flight right now (old):** a\n\n**In flight right now (older):** b\n' > "$WS/plans/$slug/in-flight-history.md"
+printf '# task\n\n**In flight right now:** a\n\n**In flight right now:** b\n' > "$WS/plans/$slug/task-cs-archive-skip.md"
+cs=$("$WS/scripts/cold-start.sh" "$slug" 2>&1 || true); ! grep -q 'more than one in-flight block' <<< "$cs" \
+  && echo "cold start leaves the archive and task files out of the block count ok" \
+  || { echo "cold start archive/task block count FAILED"; echo "$cs" | grep -n 'in-flight block'; exit 1; }
+rm -f "$WS/plans/$slug/in-flight-history.md" "$WS/plans/$slug/task-cs-archive-skip.md"
 # Cold start's RUNNING loop leaves the chain's own pid file to the CHAIN line below it, as brief.sh already does.
 mkdir -p "$WS/runs/$slug"
 sleep 20 & csbuild=$!; sleep 20 & cschain=$!
@@ -3831,12 +5428,16 @@ x=0; out=$(WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=0.15,0.6,0.003,0
 b1f="$PD/brief-hold.out"; b2f="$PD/brief-clear.out"
 WS_ALLOWANCE_DB="$aldb" "$WS/bin/ws" brief > "$b1f" 2>&1 & b1pid=$!
 "$WS/bin/ws" brief > "$b2f" 2>&1 & b2pid=$!
+c2f="$PD/cold-clear.out"
+"$WS/scripts/cold-start.sh" "$slug" > "$c2f" 2>&1 & c2pid=$!
 c1=$(WS_ALLOWANCE_DB="$aldb" "$WS/scripts/cold-start.sh" "$slug" 2>&1 || true)
-c2=$("$WS/scripts/cold-start.sh" "$slug" 2>&1 || true)
+wait "$c2pid" || true; c2=$(cat "$c2f")
 wait "$b1pid" || true; wait "$b2pid" || true
 b1=$(cat "$b1f"); b2=$(cat "$b2f")
 grep -q "^- opencode-go pool is past the 80% allowance hold" <<< "$b1" && grep -q "^  opencode-go pool is past the 80% allowance hold" <<< "$c1" \
   && ! grep -q 'allowance hold' <<< "$b2$c2" && echo "brief and cold start name the pool past the hold ok" || { echo "allowance brief lines FAILED: $(grep -n 'allowance' <<< "$b1$c1")"; exit 1; }
+# The spend report: its four tables, the unnamed-price rule, the local day boundary and its --json on a stand-in store.
+spend_cases || exit 1
 # opencode-perms: the config's other keys and permissions survive, each of the suite's own project paths is
 # allowed outside the folder, the catch-all rule comes first and the asks last, --dry-run writes nothing, and a
 # second run gives the same file.
@@ -3925,7 +5526,7 @@ done
 # A builder's working directory holds this file, so OpenCode merges it into the run.
 jq -e 'has("mcp") | not' "$WS/opencode.json" >/dev/null || bfail "the project opencode.json holds an mcp block"
 for launcher in opencode-builder.sh opencode-review.sh; do
-  grep -qx 'unset OPENCODE_CONFIG' "$WS/scripts/$launcher" || bfail "$launcher keeps the orchestrator's custom config"
+  grep -q '^unset OPENCODE_CONFIG\( \|$\)' "$WS/scripts/$launcher" || bfail "$launcher keeps the orchestrator's custom config"
 done
 echo "browser mcp is in the orchestrator config and in no builder or review config ok"
 # The independent checks start here, after opencode-perms has read projects/: each of them writes a scratch conf
@@ -3937,6 +5538,8 @@ par_start reply-time python3 -I "$WS/scripts/reply-time-check.py" --selftest
 par_start wake bash "$WS/scripts/wake-check.sh"
 par_start chain-watch bash "$WS/scripts/chain-watch-check.sh"
 par_start bg bash "$WS/scripts/bg-check.sh"
+par_start sessions-list bash "$WS/scripts/sessions-list-check.sh"
+par_start watch bash "$WS/scripts/watch-check.sh"
 par_start ask bash "$WS/scripts/ask-check.sh"
 par_start research bash "$WS/scripts/research-cases.sh"
 par_start link-check bash "$WS/scripts/link-check-check.sh"
@@ -3947,6 +5550,38 @@ par_start chain-kill bash "$WS/scripts/chain-kill-check.sh"
 par_start orchestrator-record bash "$WS/scripts/orchestrator-record-check.sh"
 par_start orchestrator-record-doc bash "$WS/scripts/orchestrator-record-doc-check.sh"
 par_start verify bash "$WS/scripts/verify-check.sh"
+# The case groups below own their scratch and only read the workspace, so they run beside the sequential body
+# instead of one after another. Each wrapper keeps the function's own scratch and removes it on both paths.
+security_diff_check() { local d; d=$(mktemp -d); security_diff_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+path_audit_check() { local d; d=$(mktemp -d); path_audit_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+secret_scan_check() { local d; d=$(mktemp -d); secret_scan_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+release_audit_check() { local d; d=$(mktemp -d); release_audit_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+calver_check() { local d; d=$(mktemp -d); calver_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+evidence_archive_check() { local d; d=$(mktemp -d); evidence_archive_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+session_hygiene_check() { local d; d=$(mktemp -d); session_hygiene_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+chat_env_check() { local d root; d=$(mktemp -d); root="$d/ws"; mkdir -p "$root/projects"; cp -a "$WS/bin" "$WS/scripts" "$WS/schema" "$root/"; cp "$WS/config.sh" "$WS/VERSION" "$root/"; chat_env_cases "$root" "$d/case" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+review_agent_check() { local d; d=$(mktemp -d); review_agent_cases "$WS/scripts/review.sh" "$WS/config.sh" "$d/case" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+review_compare_check() { local rc=0; review_compare_filter_cases "$WS" || rc=1; review_compare_cache_cases "$WS" || rc=1; review_compare_evidence_cases "$WS" || rc=1; return "$rc"; }
+review_doc_check() { review_doc_cases "$WS"; }
+precheck_cases_check() { local d; d=$(mktemp -d); precheck_citation_cases "$WS" "$d/precheck-citations" || { rm -rf "$d"; return 1; }; test_quality_cases "$WS" "$d/case" || { rm -rf "$d"; return 1; }; claims_cases "$WS" "$d/claims" || { rm -rf "$d"; return 1; }; evidence_claims_cases "$WS" "$d/evidence-claims" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+usage_limit_check() { local d; SLIB="$WS/scripts/lib.sh" SBENCH="$WS/scripts/bench.sh" SCHAIN="$WS/scripts/chain.sh"; d=$(mktemp -d); usage_limit_cases "$d" || { rm -rf "$d"; return 1; }; chain_limit_cases "$WS" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+suite_lock_check() { local d; d=$(mktemp -d); selftest_lock_cases "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+merge_lock_check() { local d; d=$(mktemp -d); merge_lock_cases "$WS" "$d" || { rm -rf "$d"; return 1; }; rm -rf "$d"; }
+par_start suite-lock suite_lock_check
+par_start merge-lock merge_lock_check
+par_start security-diff security_diff_check
+par_start path-audit path_audit_check
+par_start secret-scan secret_scan_check
+par_start release-audit release_audit_check
+par_start calver calver_check
+par_start evidence-archive evidence_archive_check
+par_start session-hygiene session_hygiene_check
+par_start chat-env chat_env_check
+par_start review-agent review_agent_check
+par_start review-compare review_compare_check
+par_start review-doc review_doc_check
+par_start precheck-cases precheck_cases_check
+par_start usage-limit usage_limit_check
 # The probe leaves no child behind (a SIGTERM-ignoring stand-in proves the group kill and the sweep), and a stale
 # pin in an existing orchestrator.json is named while a current one is silent. doctor-browser-selftest runs in the
 # background check group above, on its own temp workspace.
@@ -4278,14 +5913,74 @@ cs=$(PATH="$T/pmbin:$PATH" "$WS/scripts/cold-start.sh" "$slug3" 2>&1)
   && echo "merge post-merge failure records, notifies and shows in cold start ok" \
   || { echo "merge post-merge failure FAILED:"; echo "exit $x"; echo "status: $st"; cat "$T/notify.log" 2>/dev/null; grep -i 'post-merge' <<< "$cs"; exit 1; }
 rm -rf "$M"  # later checks commit everything under $T; a nested repo there would be swept in
-# merge-gate diff scan: the merge gate blocks a committed secret or credential file, flags risky shell spellings
-# without blocking, and reads only the changed lines.
-d=$(mktemp -d); security_diff_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
-d=$(mktemp -d); path_audit_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
-d=$(mktemp -d); secret_scan_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
-d=$(mktemp -d); release_audit_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
-d=$(mktemp -d); calver_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
-d=$(mktemp -d); evidence_archive_cases "$WS" "$d" || { rm -rf "$d"; exit 1; }; rm -rf "$d"
+# merge-gate diff scan, path audit, secret scan, release audit, calendar version, evidence archive, session
+# hygiene and chat env: each case group owns its scratch and runs in the background group started above.
+# Cold start prints one other-session line per live session except the caller's own: the caller's id is WS_SESSION_ID,
+# because runs/<slug>/session.id records the last session that recorded itself for the project, not the caller. Three
+# cases on a fixture store: the caller hidden (ses_fifth has no recorded project yet, so it shows "?"), a different
+# recorded session listed as the suite project, and an unidentified caller hiding nothing. Each id is recorded in at
+# most one runs/*/session.id: otherproj->ses_other, thirdproj->ses_third, selfproj->ses_self before the unknown-caller
+# case, and the suite project->ses_self in case 1 or ses_fifth in case 2. other_session_lines takes the first match in
+# glob (alphabetical) order, so a duplicate would let a directory name decide the project instead of the fixture. Its
+# own scratch directory, never $T: the release cases later commit $T as a project repo.
+sh_tmp=$(mktemp -d); sh_now=$(date +%s); sh_db="$sh_tmp/cold-start-sessions.db"
+python3 -I - "$sh_now" "$sh_db" <<'PY'
+import sqlite3, sys
+now, path = int(sys.argv[1]), sys.argv[2]
+db = sqlite3.connect(path)
+db.execute("create table session_v2 (id text primary key, directory text, title text, time_created integer, time_updated integer)")
+for sid, title, directory, age_min in (
+        ("ses_self", "this one", "/proj/self", 1),
+        ("ses_other", "Alpha status update", "/proj/bike", 4),
+        ("ses_third", "Gamma status update", "/proj/third", 6),
+        ("ses_fifth", "Epsilon status update", "/proj/fifth", 8),
+        ("ses_stale", "old work", "/proj/stale", 90)):
+    created = (now - age_min * 60) * 1000
+    db.execute("insert into session_v2 values (?, ?, ?, ?, ?)", (sid, directory, title, created, created))
+db.commit()
+PY
+mkdir -p "$WS/runs/otherproj" "$WS/runs/thirdproj" "$WS/runs/selfproj" "$WS/runs/$slug"
+printf 'ses_other\n' > "$WS/runs/otherproj/session.id"
+printf 'ses_third\n' > "$WS/runs/thirdproj/session.id"
+sh_cold_cleanup() {
+  rm -rf "$WS/runs/otherproj" "$WS/runs/thirdproj" "$WS/runs/selfproj" "$sh_tmp"
+  rm -f "$WS/runs/$slug/session.id"
+}
+# Case 1: the caller's id is a live session, so that line is left out and the two other recorded live sessions are
+# named; ses_fifth is live but unrecorded yet, so it is named with an unknown project.
+printf 'ses_self\n' > "$WS/runs/$slug/session.id"
+out=$(WS_SESSION_DB="$sh_db" WS_SESSION_ID=ses_self "$WS/scripts/cold-start.sh" "$slug" 2>&1)
+sh_lines=$(grep -c '^  other session:' <<< "$out" || true)
+{ [ "$sh_lines" = 3 ] && grep -q 'ses_other (otherproj, "Alpha status update") 4 min ago' <<< "$out" \
+  && grep -q 'ses_third (thirdproj, "Gamma status update") 6 min ago' <<< "$out" \
+  && grep -q 'ses_fifth (?, "Epsilon status update") 8 min ago' <<< "$out" \
+  && ! grep -q ses_self <<< "$out" && ! grep -q ses_stale <<< "$out"; } \
+  && echo "cold start hides only the caller's own session ok" \
+  || { echo "cold start other session FAILED (lines=$sh_lines):"; echo "$out"; sh_cold_cleanup; exit 1; }
+# Case 2: the recorded id names a different live session, so it is listed beside the other one: matching runs/<slug>/
+# session.id is not the caller. ses_fifth is recorded only here, so its project is the suite slug whatever the glob
+# order of runs/*/session.id.
+printf 'ses_fifth\n' > "$WS/runs/$slug/session.id"
+out=$(WS_SESSION_DB="$sh_db" WS_SESSION_ID=ses_self "$WS/scripts/cold-start.sh" "$slug" 2>&1)
+sh_lines=$(grep -c '^  other session:' <<< "$out" || true)
+{ [ "$sh_lines" = 3 ] && grep -q 'ses_other (otherproj, "Alpha status update") 4 min ago' <<< "$out" \
+  && grep -q 'ses_third (thirdproj, "Gamma status update") 6 min ago' <<< "$out" \
+  && grep -q "ses_fifth ($slug, \"Epsilon status update\") 8 min ago" <<< "$out" \
+  && ! grep -q ses_self <<< "$out" && ! grep -q ses_stale <<< "$out"; } \
+  && echo "cold start lists the recorded session when the caller is another one ok" \
+  || { echo "cold start recorded session FAILED (lines=$sh_lines):"; echo "$out"; sh_cold_cleanup; exit 1; }
+# Case 3: no caller id, so nothing is hidden and every live session is listed.
+printf 'ses_self\n' > "$WS/runs/selfproj/session.id"
+out=$(WS_SESSION_DB="$sh_db" WS_SESSION_ID= "$WS/scripts/cold-start.sh" "$slug" 2>&1)
+sh_lines=$(grep -c '^  other session:' <<< "$out" || true)
+{ [ "$sh_lines" = 4 ] && grep -q 'ses_self (selfproj' <<< "$out" \
+  && grep -q 'ses_other (otherproj, "Alpha status update") 4 min ago' <<< "$out" \
+  && grep -q 'ses_third (thirdproj, "Gamma status update") 6 min ago' <<< "$out" \
+  && grep -q "ses_fifth ($slug, \"Epsilon status update\") 8 min ago" <<< "$out" \
+  && ! grep -q ses_stale <<< "$out"; } \
+  && echo "cold start lists every live session when the caller is unknown ok" \
+  || { echo "cold start unknown caller FAILED (lines=$sh_lines):"; echo "$out"; sh_cold_cleanup; exit 1; }
+sh_cold_cleanup
 # bench: WS_BENCH_HOURS gates when a replay may start, across midnight too.
 hrs=$(sed -n '/^in_bench_hours()/,/^}/p' "$WS/scripts/bench.sh")
 bash -c "$hrs"'
@@ -4304,10 +5999,8 @@ $wfh"'
   bench_hour() { local n=$(( $(cat "$c") + 1 )); echo "$n" > "$c"; [ "$n" -lt 3 ] && echo 12 || echo 23; }; bench_last_start=""
   WS_BENCH_HOURS=22-07 WS_BENCH_OUTSIDE=wait WS_BENCH_POLL=0; wait_for_hours; echo "calls=$(cat "$c")"; rm -f "$c"' 2>&1)
 grep -q "waiting for them" <<< "$out" && grep -q "calls=3" <<< "$out" && echo "bench night-only ok" || { echo "bench night-only FAILED: $out"; exit 1; }
-# The usage-limit cases: a dated wake time, a stale LIMIT replayed, and a long wait resumed by a probe.
-SLIB="$WS/scripts/lib.sh" SBENCH="$WS/scripts/bench.sh" SCHAIN="$WS/scripts/chain.sh"
-usage_limit_cases "$T" || exit 1
-chain_limit_cases "$WS" || exit 1
+# The usage-limit cases (a dated wake time, a stale LIMIT replayed, a long wait resumed by a probe) and the chain
+# limit cases run in the background group started above, on their own scratch.
 # dispatch: --input copies a file into the worktree's .ws-evidence/; a missing one is refused.
 echo grid > "$T/input.u8"
 "$WS/scripts/dispatch.sh" --project "$slug" --dry-run --input "$T/input.u8" demo "$T/task.md" >/dev/null 2>&1 && cmp -s "$T/input.u8" "$T/.worktrees/demo/.ws-evidence/input.u8" \
@@ -4317,6 +6010,23 @@ echo grid > "$T/input.u8"
 # runner. Cases collect so the before-run below reports each one, instead of stopping at the first.
 sg=0
 sgfail() { echo "$1 FAILED"; printf '%s\n' "${2:-}" | sed -n 1,20p; sg=1; }
+# A ## Commands entry that chains commands with &&, ; or | runs as one Bash call, and the grant the entry derives
+# covers that call rather than each command in it, so a later part has no grant of its own. Dispatch warns once per
+# chain entry, names it and the fix, and still starts: the warning is not a refusal. An operator inside a quoted
+# argument is data, not a chain, and commands on separate entries are not a chain.
+printf '# chain entries\n## Commands\n`cd build && sh t.sh`, `sh t.sh ; sh t.sh`, `sh t.sh | cat`, `grep "a && b" a.txt`\n`sh t.sh`\n`cat a.txt`\n## Done when\nDone.\n' > "$T/chain.md"
+chainx=0; chain_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run sg-chain "$T/chain.md" 2>&1) || chainx=$?
+chainok=1
+for e in 'cd build && sh t.sh' 'sh t.sh ; sh t.sh' 'sh t.sh | cat'; do
+  grep -qF "warning: \`$e\` is a chain: one command per entry; a chain is granted as a single entry, so a later part is not granted on its own" <<< "$chain_out" || chainok=0
+done
+[ "$(grep -c 'one command per entry; a chain is granted as a single entry' <<< "$chain_out")" = 3 ] || chainok=0
+grep -qF 'grep "a && b" a.txt' <<< "$(grep 'one command per entry' <<< "$chain_out")" && chainok=0
+[ "$chainx" = 0 ] || chainok=0
+[ "$chainok" = 1 ] && echo "a chained ## Commands entry warns once and still dispatches ok" \
+  || sgfail "chain entry warning" "exit=$chainx
+$(grep -E 'warning|refused:|grants from' <<< "$chain_out")"
+rm -f "$T/chain.md"
 # The eval deny rule must reach the generated deny list and the OpenCode permission map. The old ws-run eval
 # case could not fail: its grant file never matched `eval`, so the runner refused it with or without the rule.
 out=$("$WS/scripts/dispatch.sh" --project "$slug" --agent opencode --dry-run sg-eval "$T/task.md" 2>&1) || true
@@ -4701,6 +6411,31 @@ D="$T/.worktrees/demo/.ws-evidence/given/arm"
   && echo "dispatch --instructions copies the arm files and names them ok" \
   || { echo "dispatch --instructions files FAILED"; echo "$out"; find "$D" -type f 2>&1; ai=1; }
 [ "$ai" = 0 ] || exit 1
+# The precheck arm is the live builder sheet with its before-answer precheck line, built here as the bench builds an
+# arm from the shipped files (agents/builder.md and lessons/builder.md, plus builder.local.md when a private install
+# has one), so a reverted line fails this case instead of passing against a stale copy. Dispatch builds the prompt
+# line from the sheet. The command is the workspace's absolute script because a builder's worktree is of the project
+# repo and holds no scripts/precheck.sh; run it as the prompt prints it against this scratch project's worktree, which
+# is not the workspace, to show a builder of another project can.
+PRE_ARM="$T/arm-precheck"; mkdir -p "$PRE_ARM/agents" "$PRE_ARM/lessons"
+cp "$WS/agents/builder.md" "$PRE_ARM/agents/builder.md"; cp "$WS/lessons/builder.md" "$PRE_ARM/lessons/builder.md"
+[ ! -f "$WS/lessons/builder.local.md" ] || cp "$WS/lessons/builder.local.md" "$PRE_ARM/lessons/builder.local.md"
+grep -qF 'Before you answer, run the workspace precheck the prompt names under `Precheck:`' "$WS/agents/builder.md" \
+  && echo "the live builder sheet carries the precheck line ok" \
+  || { echo "live builder sheet precheck line FAILED: agents/builder.md lacks the precheck line"; exit 1; }
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --print-prompt --instructions "$PRE_ARM" demo "$T/task.md" 2>&1)
+grep -qF 'Before you answer, run the workspace precheck the prompt names under `Precheck:`' <<< "$out" \
+  && grep -qF "Precheck: before you answer, run \`$WS/scripts/precheck.sh demo\`" <<< "$out" \
+  && echo "the precheck arm's line reaches the built prompt ok" \
+  || { echo "precheck arm line FAILED: the built prompt lacks the precheck line"; echo "$out"; exit 1; }
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run --instructions "$PRE_ARM" demo "$T/task.md" 2>&1)
+grep -qF "Bash($WS/scripts/precheck.sh *)" <<< "$out" \
+  && echo "the precheck command is granted ok" \
+  || { echo "precheck grant FAILED"; echo "$out"; exit 1; }
+pre_out=$(cd "$T/.worktrees/demo" && WS_PROJECT="$slug" "$WS/scripts/precheck.sh" demo 2>&1) && pre_rc=0 || pre_rc=$?
+grep -qE '^(ok|FLAG)' <<< "$pre_out" && ! grep -q 'No such file or directory' <<< "$pre_out" \
+  && echo "a builder of another project runs the prompt's precheck command ok" \
+  || { echo "precheck command FAILED (exit $pre_rc):"; echo "$pre_out"; exit 1; }
 printf '# light task\n**Track: light.**\nFix a typo.\n' > "$T/light.md"
 out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run demo "$T/light.md" 2>&1); grep -q 'timeout: 45m' <<< "$out" && echo "light-track timeout ok"
 # chain's automatic fix task keeps the original's "## Commands" grants (a fix round once could not re-run its tests).
@@ -4713,6 +6448,39 @@ grep -q 'Bash(shellcheck\*)' <<< "$out" && grep -qF 'Bash(bash tests/*)' <<< "$o
 printf 'roms\n# a comment\n' > "$T/.worktree-links"
 out=$("$WS/scripts/dispatch.sh" --project "$slug" --print-prompt demo "$T/task.md" 2>&1); rm -f "$T/.worktree-links"
 grep -q 'Linked paths: `roms` are links into the main checkout' <<< "$out" && echo "prompt names linked paths ok" || { echo "linked paths note FAILED"; grep -n 'Linked' <<< "$out"; exit 1; }
+# dispatch carries a registered project's own AGENTS.md and CLAUDE.md into the builder prompt, each under a heading
+# that names its file, AGENTS.md first and both before the task text. This workspace's own copies stay out: they are
+# the orchestrator brief the builder diet drops, so a project whose path is this workspace adds none of it.
+BP="$OC/brief-proj"; mkdir -p "$BP"; git -C "$BP" init -q -b main; echo a > "$BP/a.txt"
+git -C "$BP" add a.txt; git -C "$BP" -c user.name=t -c user.email=t@t commit -qm init
+printf '# project brief marker from AGENTS\n' > "$BP/AGENTS.md"
+printf '# project brief marker from CLAUDE\n' > "$BP/CLAUDE.md"
+printf '# task after the project brief\n' > "$OC/brief-task.md"
+printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$BP" > "$WS/projects/$slug-pj.conf"
+out=$("$WS/scripts/dispatch.sh" --project "$slug-pj" --print-prompt pj "$OC/brief-task.md" 2>&1)
+pb=0
+grep -qxF "# Project conventions from \`$BP/AGENTS.md\`" <<< "$out" || pb=1
+grep -qxF "# Project conventions from \`$BP/CLAUDE.md\`" <<< "$out" || pb=1
+[ "$(grep -c 'project brief marker from AGENTS' <<< "$out")" = 1 ] || pb=1
+[ "$(grep -c 'project brief marker from CLAUDE' <<< "$out")" = 1 ] || pb=1
+bag=$(grep -nF "# Project conventions from \`$BP/AGENTS.md\`" <<< "$out" | cut -d: -f1 || true)
+bcl=$(grep -nF "# Project conventions from \`$BP/CLAUDE.md\`" <<< "$out" | cut -d: -f1 || true)
+btk=$(grep -nF '# task after the project brief' <<< "$out" | cut -d: -f1 || true)
+[ -n "$bag" ] && [ -n "$bcl" ] && [ -n "$btk" ] && [ "$bag" -lt "$bcl" ] && [ "$bcl" -lt "$btk" ] || pb=1
+[ "$pb" = 0 ] && echo "dispatch carries a project's own AGENTS.md then CLAUDE.md before the task ok" \
+  || { echo "dispatch project brief FAILED"; grep -nE 'project brief marker|Project conventions|task after the project brief' <<< "$out"; exit 1; }
+BW="$OC/brief-ws"; mkdir -p "$BW/projects" "$BW/plans" "$BW/runs" "$BW/bin"
+git -C "$BW" init -q -b main
+cp -a "$WS/scripts" "$BW/scripts"; cp -a "$WS/bin/." "$BW/bin/"
+cp -a "$WS/agents" "$BW/agents"; cp -a "$WS/lessons" "$BW/lessons"; cp -a "$WS/schema" "$BW/schema"
+cp "$WS/config.sh" "$BW/config.sh"; cp "$WS/checklist.md" "$BW/checklist.md"
+printf '# workspace brief marker\n' > "$BW/AGENTS.md"
+git -C "$BW" add -A; git -C "$BW" -c user.name=t -c user.email=t@t commit -qm "scratch workspace"
+printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$BW" > "$BW/projects/self.conf"
+out=$("$BW/scripts/dispatch.sh" --project self --print-prompt wsown "$OC/brief-task.md" 2>&1)
+{ grep -q 'prompt bytes:' <<< "$out" && ! grep -q 'workspace brief marker' <<< "$out"; } \
+  && echo "dispatch leaves this workspace's own AGENTS.md out of the prompt ok" \
+  || { echo "dispatch workspace brief FAILED"; grep -n 'workspace brief\|prompt bytes' <<< "$out"; exit 1; }
 # lessons: a role's .local.md reaches its prompt after the shared file, and cold-start names the orchestrator's.
 L="$T/lessons"; mkdir -p "$L"; printf -- '- shared lesson marker\n' > "$L/builder.md"; printf -- '- local lesson marker\n' > "$L/builder.local.md"
 printf -- '- o\n' > "$L/orchestrator.md"; printf -- '- p\n- q\n' > "$L/orchestrator.local.md"
@@ -4836,6 +6604,30 @@ for ev in 'tests/tutor/test_web.py::test_x' 'tests/tutor/test_web.py:test_x' 'te
 done
 out=$(cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\"no/such.py::test_y\"}]}") && x=0 || x=1
 { [ "$x" = 1 ] && grep -q 'evidence no/such.py is not in the worktree' <<< "$out"; } && echo "check-result missing test id evidence ok" || { echo "check-result missing test id evidence FAILED"; echo "$out"; crbad=1; }
+# Trailing punctuation from prose is not part of the path: a possessive ("x.log's") names x.log, while a word
+# with no file behind it is flagged as written, not as a path the check invented.
+printf 'ok\n' > "$T/.worktrees/demo/.ws-evidence/x.log"
+out=$(cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\".ws-evidence/x.log's output checks\"}]}") && x=0 || x=1
+{ [ "$x" = 0 ] && grep -q '\.ws-evidence/x.log has no row' <<< "$out" && ! grep -q 'is not in the worktree' <<< "$out"; } && echo "check-result evidence with a possessive ok" || { echo "check-result evidence possessive FAILED"; echo "$out"; crbad=1; }
+out=$(cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\".ws-evidence/missing.log,\"}]}") && x=0 || x=1
+{ [ "$x" = 1 ] && grep -q 'evidence .ws-evidence/missing.log, is not in the worktree' <<< "$out"; } && echo "check-result missing evidence with trailing punctuation ok" || { echo "check-result missing evidence punctuation FAILED"; echo "$out"; crbad=1; }
+# A citation suffix followed by the punctuation of prose ("a.md:12,14.", ".log:93,", "file.py:test_x,") names the
+# file the same way either alone does: the suffix strip runs again on each punctuation-stripped form.
+printf 'lines\n' > "$T/.worktrees/demo/.ws-evidence/x.py"; printf 'def test_x():\n    pass\n' > "$T/.worktrees/demo/.ws-evidence/file.py"
+mkdir -p "$T/.worktrees/demo/reports"; printf 'report\n' > "$T/.worktrees/demo/reports/x.md"
+for ev in '.ws-evidence/t.log:345,' '.ws-evidence/a.md:12,14.' '.ws-evidence/x.py:12,' '.ws-evidence/file.py:test_x,' 'reports/x.md:1-20;'; do
+  out=$(cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\"$ev\"}]}") && x=0 || x=1
+  { [ "$x" = 0 ] && grep -q 'ok    done-when met (observed): a' <<< "$out"; } && echo "check-result citation plus punctuation $ev ok" || { echo "check-result citation plus punctuation $ev FAILED"; echo "$out"; crbad=1; }
+done
+# A bare evidence name with prose punctuation has no slash for the flag to match, so the flag test runs on the
+# punctuation-stripped form while the message keeps the word as written. The two names above exist by now, so
+# remove them first to reproduce the missing case ("t.log:" is the colon citation form the tool supports).
+rm -f "$T/.worktrees/demo/.ws-evidence/t.log" "$T/.worktrees/demo/.ws-evidence/x.log"
+for ev in 't.log:' 'x.log,'; do
+  out=$(cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\"$ev\"}]}") && x=0 || x=1
+  { [ "$x" = 1 ] && grep -qF "evidence $ev is not in the worktree" <<< "$out"; } && echo "check-result missing bare evidence $ev ok" || { echo "check-result missing bare evidence $ev FAILED"; echo "$out"; crbad=1; }
+done
+echo ok > "$T/.worktrees/demo/.ws-evidence/t.log"
 [ "$crbad" = 0 ] || exit 1
 # Leave a passing result in demo.jsonl for the wait re-check below.
 cr "{\"status\":\"done\",$base,\"done_when\":[{\"item\":\"a\",\"status\":\"met\",\"basis\":\"observed\",\"evidence\":\".ws-evidence/a.md:12,14\"}]}" >/dev/null
@@ -4964,6 +6756,9 @@ out=$(crow ".ws-evidence/t.log" ".ws-evidence/nots.log") && x=0 || x=1
   && echo "check-result notes done-when evidence with no runs.tsv at all ok" || { echo "check-result done-when no runs.tsv FAILED (exit $x)"; echo "$out"; exit 1; }
 rm -f "$T/.worktrees/demo/.ws-evidence/nots.log"
 rm -f "$T/.worktrees/demo/.ws-evidence/cr-shot.png" "$T/cr-full.md" "$T/cr-light.md"
+# The cost measure: a stored cost prints plain, a stored 0 is priced from its token classes and marked ~, and a run
+# neither source can price reads ? with the reason, on its own scratch workspace.
+cost_measure_cases "$WS" || exit 1
 # review: the prompt carries the task's done-when and the builder's report of it.
 printf '# t\n\n## Done when\nThe widget renders.\n\n## Commands\nnone\n' > "$T/dw.md"; printf 'task=%s\n' "$T/dw.md" > "$WS/runs/$slug/demo.task.txt"
 cr "{\"status\":\"partial\",$base,\"done_when\":[{\"item\":\"The widget renders.\",\"status\":\"partial\",\"basis\":\"inferred\",\"evidence\":\"no browser here\"}]}" >/dev/null || true
@@ -5004,10 +6799,7 @@ printf 'keep demo unmerged until recorded\n' > "$P/other/p.md"
 out=$(WS_PLANS_DIR="$P" "$WS/bin/ws" --project "$slug" review --print-prompt demo 2>&1 || true)
 grep -q "demo is named in other projects' plans; read them before merging: plans/other/p.md" <<< "$out" && echo "review names other plans ok" || { echo "review other plans FAILED:"; echo "$out" | head -5; exit 1; }
 # review: the agent follows the branch's changed files unless --agent or WS_REVIEW_AGENT forces one. Its own repo
-# lives outside $T, which other cases stage as one git tree.
-rad=$(mktemp -d)
-review_agent_cases "$WS/scripts/review.sh" "$WS/config.sh" "$rad/case" || { rm -rf "$rad"; exit 1; }
-rm -rf "$rad"
+# lives outside $T, which other cases stage as one git tree; it runs in the background group started above.
 # review: a reviewer model at its usage limit is retried once on the light-track model (a stand-in claude on PATH).
 mkdir -p "$T/fakebin"; cat > "$T/fakebin/claude" <<'FAKE'
 #!/bin/bash
@@ -5325,6 +7117,9 @@ out=$("$WS/bin/ws" --project "$slug" status 2>&1 || true)
   && ! grep -qF '/old/secret' <<< "$out"; } \
   && echo "a re-dispatched run leaves its replaced path audit out of ws status ok" \
   || { echo "dispatch stale path audit FAILED: $(ls "$WS/runs/$slug"/clstale*path-audit* 2>/dev/null)"; echo "$out"; exit 1; }
+# The oc cases own their tab records: the workspace's real runs/ holds the live tabs of sessions that started this
+# suite, and a launch must not refuse because of one. The fastbin's 1.19.1 names the line unless a case sets it.
+OCRUNS=$(mktemp -d); export WS_TAB_RUNS_ROOT="$OCRUNS"; unset WS_OPENCODE_LINE
 # ws oc: the short launcher prints the pinned project and the orchestrator config, and leaves state/current alone.
 before_cur=$(cat "$WS/state/current" 2>/dev/null || true)
 out=$("$WS/bin/ws" oc "$slug" --print)
@@ -5363,10 +7158,113 @@ oc1cfg="$WS/runs/$slug/oc.config.1x.json"
   && [ "$(cat "$WS/runs/$slug/oc.port")" = 5123 ] \
   && echo "ws oc refuses a WS_OC_PORT that is not a number ok" || { echo "ws oc WS_OC_PORT=abc FAILED (exit $x): $out"; exit 1; }
 kill "$ocbusy" 2>/dev/null || true; wait "$ocbusy" 2>/dev/null || true; rm -rf "$OCL"; rm -f "$WS/runs/$slug/oc.port"
-# ws oc on 2.x: the TUI has no --port/--hostname. The launcher detects the line from --version, sets the background
-# service's port, restarts it with a config that adds the 2.x lesson to the project's instruction list, then starts
-# the TUI. A stand-in opencode records each call.
-OC2L=$(mktemp -d); printf '#!/usr/bin/env bash\nprintf "%%s\\n" "${*:-<none>}" >> "%s/calls"\nprintf "%%s" "${OPENCODE_CONFIG_CONTENT:-}" > "%s/inline.json"\ncase "$1" in --version) echo "opencode v2.2.7" ;; esac\nexit 0\n' "$OC2L" "$OC2L" > "$OC2L/opencode"; chmod +x "$OC2L/opencode"
+# ws oc records the tab it starts and refuses a second one on the same project from that record alone: a start writes
+# runs/<slug>/tab.<pid> holding the pid's start time, and the next launch reads only those records, never the process
+# table (on 2.x the one shared service and every child of a client carry the same WS_PROJECT). The launcher execs the
+# client, so the client keeps the launcher's pid; a stand-in opencode that sleeps stands in for it, and it names its
+# own pid so the case can compare it with the record.
+OCP=$(mktemp -d)
+printf '#!/usr/bin/env bash\ncase "$1" in --version) exit 0 ;; esac\nprintf "%%s" "$$" > "%s/pid"\nsleep 30\n' "$OCP" > "$OCP/opencode"
+chmod +x "$OCP/opencode"
+( exec env PATH="$OCP:$PATH" WS_OC_PORT=$ocbase "$WS/bin/ws" oc "$slug" > "$OCP/launch.log" 2>&1 ) & ocpid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$OCP/pid" ] && break; sleep 0.1; done
+recpid=$(cat "$OCP/pid" 2>/dev/null) || recpid=""
+ocstarted=""
+[ -z "$recpid" ] || ocstarted=$(ps -o lstart= -p "$recpid" 2>/dev/null | sed 's/^ *//;s/  */ /g') || true
+{ [ -n "$recpid" ] && [ "$recpid" = "$ocpid" ] && [ -f "$OCRUNS/$slug/tab.$recpid" ] \
+  && [ "$(cat "$OCRUNS/$slug/tab.$recpid")" = "$ocstarted" ]; } \
+  && echo "ws oc records the pid and start time of the client it execs ok" \
+  || { echo "ws oc tab record FAILED: launcher=[$ocpid] standin=[$recpid] record=[$(cat "$OCRUNS/$slug/tab.$recpid" 2>/dev/null)] started=[$ocstarted]"
+       echo "launch: $(cat "$OCP/launch.log" 2>/dev/null)"
+       kill "$ocpid" 2>/dev/null; exit 1; }
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 3 ] && [ "$(grep -c '^ws oc: a session is already open' <<< "$out")" = 1 ] \
+  && grep -q "a session is already open on $slug: pid $recpid, started $ocstarted" <<< "$out" \
+  && grep -q -- "ws oc $slug --force" <<< "$out" \
+  && [ "$(compgen -G "$OCRUNS/$slug/tab.*" | wc -l)" = 1 ]; } \
+  && echo "ws oc refuses a second launch from a live tab record, one line naming its pid and start time ok" \
+  || { echo "ws oc tab guard FAILED (exit $x): $out"; echo "records=[$(compgen -G "$OCRUNS/$slug/tab.*")]"; kill "$ocpid" 2>/dev/null; exit 1; }
+x=0; out=$("$WS/bin/ws" oc "$slug" --print --force 2>&1) || x=$?
+{ [ "$x" = 0 ] && grep -q "warning: a session is already open on $slug: pid $recpid, started $ocstarted" <<< "$out" \
+  && grep -q "WS_PROJECT=$slug" <<< "$out"; } \
+  && echo "ws oc --force continues past a live tab with the same line as a warning ok" \
+  || { echo "ws oc tab --force FAILED (exit $x): $out"; kill "$ocpid" 2>/dev/null; exit 1; }
+kill "$ocpid" 2>/dev/null || true; wait "$ocpid" 2>/dev/null || true
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! grep -q 'already open' <<< "$out" && [ ! -e "$OCRUNS/$slug/tab.$recpid" ]; } \
+  && echo "ws oc passes once the tab's process is gone and deletes its record ok" \
+  || { echo "ws oc dead tab FAILED (exit $x): $out"; echo "record=[$(cat "$OCRUNS/$slug/tab.$recpid" 2>/dev/null)]"; exit 1; }
+# A record written by hand for a process that is live is read the same way: the guard names that pid and its start
+# time and refuses, and once the process is killed the next launch passes and the record is gone.
+sleep 30 & handpid=$!
+handstarted=$(ps -o lstart= -p "$handpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$handstarted" > "$OCRUNS/$slug/tab.$handpid"
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 3 ] && [ "$(grep -c '^ws oc: a session is already open' <<< "$out")" = 1 ] \
+  && grep -q "a session is already open on $slug: pid $handpid, started $handstarted" <<< "$out"; } \
+  && echo "ws oc refuses a launch from a record written for a live process ok" \
+  || { echo "ws oc hand-written record FAILED (exit $x): $out"; kill "$handpid" 2>/dev/null; exit 1; }
+kill "$handpid" 2>/dev/null || true; wait "$handpid" 2>/dev/null || true
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! grep -q 'already open' <<< "$out" && [ ! -e "$OCRUNS/$slug/tab.$handpid" ]; } \
+  && echo "ws oc passes once that process is killed and deletes its record ok" \
+  || { echo "ws oc killed hand-written record FAILED (exit $x): $out"; exit 1; }
+# A record for a pid that no process holds is ignored and removed, never a refusal.
+true & deadpid=$!; wait "$deadpid" 2>/dev/null || true
+printf 'Mon Jan  1 00:00:00 2001\n' > "$OCRUNS/$slug/tab.$deadpid"
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! grep -q 'already open' <<< "$out" && [ ! -e "$OCRUNS/$slug/tab.$deadpid" ]; } \
+  && echo "ws oc ignores and deletes a record whose pid does not exist ok" \
+  || { echo "ws oc absent pid record FAILED (exit $x): $out"; exit 1; }
+# A record whose pid now belongs to a later process is not that tab either: its start time differs, so it is removed
+# instead of refusing the launch (the pid-reuse shape a bare pid check would read as a live tab).
+sleep 30 & livepid=$!
+printf 'Mon Jan  1 00:00:00 2001\n' > "$OCRUNS/$slug/tab.$livepid"
+x=0; out=$("$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! grep -q 'already open' <<< "$out" && [ ! -e "$OCRUNS/$slug/tab.$livepid" ]; } \
+  && echo "ws oc ignores and deletes a record whose pid another process has taken ok" \
+  || { echo "ws oc reused pid record FAILED (exit $x): $out"; kill "$livepid" 2>/dev/null; exit 1; }
+kill "$livepid" 2>/dev/null || true; wait "$livepid" 2>/dev/null || true
+# The 2.x shared service carries the pin and runs in the workspace, and it is not a tab: only the launcher's own
+# records are read, so a service.json naming a live pid refuses nothing.
+sleep 30 & ocsvc=$!
+mkdir -p "$OCP/state/opencode"
+printf '{"url":"http://127.0.0.1:1","password":"pw","pid":%s}\n' "$ocsvc" > "$OCP/state/opencode/service.json"
+x=0; out=$(XDG_STATE_HOME="$OCP/state" "$WS/bin/ws" oc "$slug" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! grep -q 'already open' <<< "$out" && grep -q "WS_PROJECT=$slug" <<< "$out"; } \
+  && echo "ws oc does not count the 2.x background service as a tab ok" \
+  || { echo "ws oc service tab FAILED (exit $x): $out"; kill "$ocsvc" 2>/dev/null; exit 1; }
+kill "$ocsvc" 2>/dev/null || true; wait "$ocsvc" 2>/dev/null || true
+rm -rf "$OCP" "$WS/runs/$slug/oc.config.1x.json"; rm -f "$OCRUNS/$slug"/tab.*
+# oc_other_project_tabs reads every registered project's records through oc_live_tabs: a live record of another project
+# is the only line it prints, a stale record of that project is deleted, and this project's own live record is not
+# listed. Chat takes the same one service and is listed too, but has its own case below.
+slugoth="$slug-oth"
+printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$T" > "$WS/projects/$slugoth.conf"
+mkdir -p "$OCRUNS/$slugoth"
+sleep 30 & othpid=$!
+othstarted=$(ps -o lstart= -p "$othpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$othstarted" > "$OCRUNS/$slugoth/tab.$othpid"
+true & othdead=$!; wait "$othdead" 2>/dev/null || true
+printf 'Mon Jan  1 00:00:00 2001\n' > "$OCRUNS/$slugoth/tab.$othdead"
+sleep 30 & selfpid=$!
+selfstarted=$(ps -o lstart= -p "$selfpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$selfstarted" > "$OCRUNS/$slug/tab.$selfpid"
+out=$( ( . "$WS/scripts/lib.sh"; oc_other_project_tabs "$slug" ) 2>&1 || true)
+{ [ "$out" = "$slugoth"$'\t'"$othpid"$'\t'"$othstarted" ] \
+  && [ ! -e "$OCRUNS/$slugoth/tab.$othdead" ] \
+  && [ -e "$OCRUNS/$slug/tab.$selfpid" ]; } \
+  && echo "oc_other_project_tabs lists only another project's live tab and deletes the stale one ok" \
+  || { echo "oc_other_project_tabs FAILED: [$out] records=[$(compgen -G "$OCRUNS/$slugoth/tab.*")] this=[$(compgen -G "$OCRUNS/$slug/tab.*")]"
+       kill "$othpid" "$selfpid" 2>/dev/null; rm -f "$WS/projects/$slugoth.conf"; rm -rf "$OCRUNS/$slugoth"; exit 1; }
+kill "$othpid" "$selfpid" 2>/dev/null || true; wait "$othpid" "$selfpid" 2>/dev/null || true
+rm -f "$WS/projects/$slugoth.conf"; rm -rf "$OCRUNS/$slugoth"; rm -f "$OCRUNS/$slug/tab.$selfpid"
+# ws oc on 2.x with WS_OC_SESSION_SERVER=0: the shared-service fallback the old default used. The launcher detects
+# the line from --version, sets the background service's port, restarts it with a config that adds the 2.x lesson to
+# the project's instruction list, then starts the TUI. A stand-in opencode records each call.
+# Only the TUI call has no arguments and cold-starts; doctor probes the cold start runs (`--version`, `auth list`) carry
+# an argument, and letting them cold-start recursed and rewrote cold.txt while the case was reading it.
+OC2L=$(mktemp -d); printf '#!/usr/bin/env bash\nprintf "%%s\\n" "${*:-<none>}" >> "%s/calls"\nprintf "%%s" "${OPENCODE_CONFIG_CONTENT:-}" > "%s/inline.json"\nprintf "project=%%s\\nchat_dir=%%s\\nchat_workspace=%%s\\ndisable=%%s\\npid=%%s\\ntab_pid=%%s\\ntab_slug=%%s\\n" "${WS_PROJECT:-none}" "${WS_CHAT_DIR:-none}" "${WS_CHAT_WORKSPACE:-none}" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" "$$" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "%s/env"\ncase "$1" in --version) echo "opencode v2.2.7"; exit 0 ;; service) printf "tab_pid=%%s\\ntab_slug=%%s\\n" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "%s/service.env"; if [ "$2" = restart ] && [ -n "${OC2_SERVICE_PORT:-}" ]; then mkdir -p "${XDG_STATE_HOME:-$HOME/.local/state}/opencode"; printf "{\\"url\\":\\"http://127.0.0.1:%%s\\",\\"password\\":\\"pw\\"}\\n" "$OC2_SERVICE_PORT" > "${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"; fi; exit 0 ;; esac\nif [ $# -eq 0 ] && [ -n "${OC2_COLD:-}" ]; then "%s/scripts/cold-start.sh" "${WS_PROJECT:-}" > "$OC2_COLD" 2>&1 || true; fi\nexit 0\n' "$OC2L" "$OC2L" "$OC2L" "$OC2L" "$WS" > "$OC2L/opencode"; chmod +x "$OC2L/opencode"
 # A launching case reads the service password from XDG_STATE_HOME, so it gets its own empty state directory: the
 # machine's real service.json stays unread and its password out of the stand-in's environment.
 mkdir -p "$OC2L/state"
@@ -5374,7 +7272,7 @@ oc2base=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0))
 python3 -c 'import socket, sys, time; s=socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' "$oc2base" & oc2busy=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do (exec 3<>"/dev/tcp/127.0.0.1/$oc2base") 2>/dev/null && break; sleep 0.2; done
 rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.config.json"
-out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OPENCODE_LINE= WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" --print || true)
+out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE= WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" --print || true)
 grep -q "opencode service set port $((oc2base + 1))" <<< "$out" && grep -q 'opencode service restart' <<< "$out" \
   && ! grep -q -- '--port' <<< "$out" && [ ! -e "$WS/runs/$slug/oc.port" ] \
   && jq -e --arg f "$WS/lessons/opencode-2.md" '.instructions | index($f)' "$WS/runs/$slug/oc.config.json" >/dev/null \
@@ -5386,17 +7284,35 @@ grep -q "opencode service set port $((oc2base + 1))" <<< "$out" && grep -q 'open
   && echo "ws oc 2.x --print shows the service commands, the line lesson and the 2.x config shape ok" \
   || { echo "ws oc 2.x --print FAILED:"; echo "$out"; jq . "$WS/runs/$slug/oc.config.json"; exit 1; }
 : > "$OC2L/calls"
-OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OPENCODE_LINE= WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" >/dev/null 2>&1 || true
+out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE= WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" 2>&1 || true)
 [ "$(sed -n '1p' "$OC2L/calls")" = "--version" ] \
   && [ "$(sed -n '2p' "$OC2L/calls")" = "service set port $((oc2base + 1))" ] \
   && [ "$(sed -n '3p' "$OC2L/calls")" = "service restart" ] && [ "$(sed -n '4p' "$OC2L/calls")" = "<none>" ] \
   && [ "$(grep -c '' "$OC2L/calls")" = 4 ] \
   && [ "$(cat "$WS/runs/$slug/oc.port")" = "$((oc2base + 1))" ] \
+  && ! grep -q 'ws oc: the service answers on' <<< "$out" \
   && jq -e --arg f "$WS/lessons/opencode-2.md" '.instructions | index($f)' "$OC2L/inline.json" >/dev/null \
+  && [ "$(sed -n 's/^tab_pid=//p' "$OC2L/env")" = "$(sed -n 's/^pid=//p' "$OC2L/env")" ] \
+  && [ "$(sed -n 's/^tab_slug=//p' "$OC2L/env")" = "$slug" ] \
+  && [ "$(sed -n 's/^tab_pid=//p' "$OC2L/service.env")" = none ] \
+  && [ "$(sed -n 's/^tab_slug=//p' "$OC2L/service.env")" = none ] \
+  && [ -f "$OCRUNS/$slug/tab.$(sed -n 's/^pid=//p' "$OC2L/env")" ] \
   && echo "ws oc 2.x sets the service port, restarts it, exports the inline lesson config and starts the TUI ok" \
-  || { echo "ws oc 2.x start FAILED: $(cat "$OC2L/calls" 2>/dev/null) / $(cat "$WS/runs/$slug/oc.port" 2>/dev/null) / $(cat "$OC2L/inline.json" 2>/dev/null)"; exit 1; }
+  || { echo "ws oc 2.x start FAILED: $(cat "$OC2L/calls" 2>/dev/null) / $(cat "$WS/runs/$slug/oc.port" 2>/dev/null) / $(cat "$OC2L/inline.json" 2>/dev/null) / $out"; exit 1; }
+# The service can answer on a port other than the one asked for; it writes that port to its own state file. The launch
+# takes the file's port, records it and says so once, instead of leaving the requested port in runs/<slug>/oc.port.
+OC2S=$(mktemp -d)
+svc_req=$((oc2base + 1)); svc_real=$((oc2base + 3))
 : > "$OC2L/calls"
-OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OPENCODE_LINE=2 "$WS/bin/ws" oc "$slug" --port 5123 >/dev/null 2>&1 || true
+x=0; out=$(OC2_SERVICE_PORT=$svc_real OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2S" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+line="ws oc: the service answers on $svc_real, not $svc_req; runs/$slug/oc.port records $svc_real"
+{ [ "$x" = 0 ] && [ "$(cat "$WS/runs/$slug/oc.port")" = "$svc_real" ] \
+  && [ "$(grep -cxF "$line" <<< "$out")" = 1 ]; } \
+  && echo "ws oc 2.x records the port the restarted service answers on and says so once ok" \
+  || { echo "ws oc 2.x service port FAILED (exit $x): record=[$(cat "$WS/runs/$slug/oc.port" 2>/dev/null)] out=$out"; exit 1; }
+rm -rf "$OC2S"
+: > "$OC2L/calls"
+OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 "$WS/bin/ws" oc "$slug" --port 5123 >/dev/null 2>&1 || true
 [ "$(cat "$WS/runs/$slug/oc.port")" = 5123 ] && [ "$(sed -n '1p' "$OC2L/calls")" = "service set port 5123" ] \
   && echo "ws oc 2.x keeps a caller's --port ok" \
   || { echo "ws oc 2.x caller port FAILED: $(cat "$OC2L/calls" 2>/dev/null)"; exit 1; }
@@ -5405,16 +7321,502 @@ OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/s
 slugoc2="$slug-oc2"
 printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$T" > "$WS/projects/$slugoc2.conf"
 : > "$OC2L/calls"
-OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OPENCODE_LINE=2 "$WS/bin/ws" oc "$slugoc2" --port 5124 >/dev/null 2>&1 || true
+OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 "$WS/bin/ws" oc "$slugoc2" --port 5124 >/dev/null 2>&1 || true
 [ "$(cat "$WS/runs/$slugoc2/oc.port")" = 5124 ] \
   && [ "$(sed -n '1p' "$OC2L/calls")" = "service set port 5124" ] \
   && [ "$(sed -n '2p' "$OC2L/calls")" = "service restart" ] \
   && [ "$(cat "$WS/runs/$slug/oc.port")" = 5123 ] \
   && echo "ws oc 2.x a second project reconfigures the one shared service ok" \
   || { echo "ws oc 2.x second project FAILED: $(cat "$OC2L/calls" 2>/dev/null) / $(cat "$WS/runs/$slugoc2/oc.port" 2>/dev/null)"; exit 1; }
+# A live tab of another project refuses this 2.x launch before the port is chosen, so the one service is never
+# restarted with this project's config and the live tab's session is not re-pointed. --force is for a second tab on
+# one project, so it does not bypass the refusal. The stand-in records every call, so no service set port can hide.
+sleep 30 & othlive=$!
+othlive_started=$(ps -o lstart= -p "$othlive" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$othlive_started" > "$OCRUNS/$slugoc2/tab.$othlive"
+: > "$OC2L/calls"
+x=0; out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+{ [ "$x" = 3 ] \
+  && grep -qF "ws oc: $slugoc2 already has a live tab (pid $othlive, started $othlive_started); ws oc refuses a launch while another tab is live, so close it first" <<< "$out" \
+  && grep -qF "bin/ws --project $slugoc2" <<< "$out" \
+  && ! grep -q 'service set port' "$OC2L/calls"; } \
+  && echo "ws oc 2.x refuses another project's live tab before the service port is set, naming it and the way forward ok" \
+  || { echo "ws oc 2.x other-project refusal FAILED (exit $x): $out calls=[$(cat "$OC2L/calls" 2>/dev/null)]"; kill "$othlive" 2>/dev/null; exit 1; }
+: > "$OC2L/calls"
+x=0; out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" --force 2>&1) || x=$?
+{ [ "$x" = 3 ] && grep -qF "$slugoc2 already has a live tab" <<< "$out" && ! grep -q 'service set port' "$OC2L/calls"; } \
+  && echo "ws oc 2.x --force does not bypass another project's live tab ok" \
+  || { echo "ws oc 2.x --force other-project FAILED (exit $x): $out calls=[$(cat "$OC2L/calls" 2>/dev/null)]"; kill "$othlive" 2>/dev/null; exit 1; }
+kill "$othlive" 2>/dev/null || true; wait "$othlive" 2>/dev/null || true
+: > "$OC2L/calls"
+x=0; out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+{ [ "$x" = 0 ] && grep -q "service set port $((oc2base + 1))" "$OC2L/calls" \
+  && [ ! -e "$OCRUNS/$slugoc2/tab.$othlive" ]; } \
+  && echo "ws oc 2.x proceeds once that other tab's record is stale and deletes it ok" \
+  || { echo "ws oc 2.x stale other-project FAILED (exit $x): $out calls=[$(cat "$OC2L/calls" 2>/dev/null)]"; exit 1; }
+# A chat tab takes the same one service, so its live record refuses a project launch the same way, naming chat.
+mkdir -p "$OCRUNS/chat"
+sleep 30 & chatlive=$!
+chatlive_started=$(ps -o lstart= -p "$chatlive" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$chatlive_started" > "$OCRUNS/chat/tab.$chatlive"
+: > "$OC2L/calls"
+x=0; out=$(OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 WS_OC_PORT=$oc2base "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+{ [ "$x" = 3 ] && grep -qF "ws oc: chat already has a live tab (pid $chatlive, started $chatlive_started);" <<< "$out" \
+  && grep -qF "close the chat tab before starting $slug's session" <<< "$out" \
+  && ! grep -qF "bin/ws --project chat" <<< "$out" && ! grep -q 'service set port' "$OC2L/calls"; } \
+  && echo "ws oc 2.x refuses while a chat tab is live, naming chat ok" \
+  || { echo "ws oc 2.x chat-tab refusal FAILED (exit $x): $out calls=[$(cat "$OC2L/calls" 2>/dev/null)]"; kill "$chatlive" 2>/dev/null; rm -f "$OCRUNS/chat/tab.$chatlive"; exit 1; }
+kill "$chatlive" 2>/dev/null || true; wait "$chatlive" 2>/dev/null || true; rm -f "$OCRUNS/chat/tab.$chatlive"
+# A chat session exports its folder, workspace and project-discovery disable into every child shell. ws oc must clear
+# them so the shared service and the project session take the project path; the stand-in records its environment and
+# runs cold-start.sh in it, so the brief line is checked too.
+: > "$OC2L/calls"; rm -f "$OC2L/env" "$OC2L/cold.txt" "$OC2L/oc.out"
+x=0; WS_CHAT_DIR="$OC2L/chat" WS_CHAT_WORKSPACE="$WS" OPENCODE_CONFIG_PROJECT_DISABLE=1 OC2_COLD="$OC2L/cold.txt" \
+  OC2_LOG="$OC2L" PATH="$OC2L:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OC2L/state" WS_OC_SESSION_SERVER=0 WS_OPENCODE_LINE=2 \
+  "$WS/bin/ws" oc "$slug" --port 5125 > "$OC2L/oc.out" 2>&1 || x=$?
+# The cold-start the stand-in runs is the producer: wait for the env write's last field and the cold-start header
+# before reading either, so a slow producer is not read mid-write. The assertion below is unchanged.
+wait_for grep -qxF 'disable=none' "$OC2L/env" || true
+wait_for grep -q '^=== ws cold-start' "$OC2L/cold.txt" || true
+{ grep -qxF "project=$slug" "$OC2L/env" \
+  && grep -qxF 'chat_dir=none' "$OC2L/env" \
+  && grep -qxF 'chat_workspace=none' "$OC2L/env" \
+  && grep -qxF 'disable=none' "$OC2L/env" \
+  && grep -q '^=== ws cold-start' "$OC2L/cold.txt" \
+  && ! grep -q '^chat: ' "$OC2L/cold.txt"; } \
+  && echo "ws oc clears a chat session's env, pins the project and cold-starts the project brief ok" \
+  || { echo "ws oc chat env FAILED (exit $x)"; echo "ws oc output: $(cat "$OC2L/oc.out" 2>/dev/null)"
+       echo "env: $(cat "$OC2L/env" 2>/dev/null)"; echo "calls: $(cat "$OC2L/calls" 2>/dev/null)"
+       echo "cold:"; cat "$OC2L/cold.txt" 2>/dev/null; exit 1; }
+rm -f "$OC2L/env" "$OC2L/cold.txt" "$OC2L/oc.out"
 rm -f "$WS/projects/$slugoc2.conf"; rm -rf "$WS/runs/$slugoc2" "$WS/plans/$slugoc2"
 kill "$oc2busy" 2>/dev/null || true; wait "$oc2busy" 2>/dev/null || true; rm -rf "$OC2L"
 rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.config.json"
+# The 2.x default: each session starts its own server instead of moving the one shared service. A stand-in opencode
+# answers `serve` (recording the port, password, config and environment it was given) and the TUI (snapshotting the
+# records while it runs, then exiting), and a stand-in curl answers the health check. After the TUI exits the
+# launcher's trap must stop the server and remove its records, so two projects can run at once.
+OCPV=$(mktemp -d)
+cat > "$OCPV/opencode" <<'OCPVSTUB'
+#!/usr/bin/env bash
+log=${OCPV:?}
+case "$1" in
+  --version) echo "opencode v2.2.7"; exit 0 ;;
+  serve)
+    port=""; prev=""
+    for a in "$@"; do
+      case "$a" in
+        --port=*) port="${a#--port=}" ;;
+        *) [ "$prev" = --port ] && port="$a" ;;
+      esac
+      prev="$a"
+    done
+    printf 'port=%s\npassword=%s\nconfig=%s\nproject=%s\nchat_dir=%s\nchat_workspace=%s\ndisable=%s\nevents=%s\ncwd=%s\n' \
+      "$port" "${OPENCODE_PASSWORD:-}" "${OPENCODE_CONFIG:-}" "${WS_PROJECT:-none}" "${WS_CHAT_DIR:-none}" \
+      "${WS_CHAT_WORKSPACE:-none}" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" "${WS_RUN_EVENTS:-none}" "$PWD" > "$log/serve.env"
+    printf '%s\n' "$$" > "$log/serve.pid"
+    [ -z "${OCPV_SERVE_FAIL:-}" ] || exit 1
+    exec sleep 60 ;;
+  service) printf 'service %s\n' "$*" >> "$log/calls"; exit 0 ;;
+  *)
+    root="${WS_CHAT_WORKSPACE:-$PWD}"; slug="${WS_PROJECT:-chat}"
+    for f in oc.port oc.password server.pid; do
+      [ -f "$root/runs/$slug/$f" ] && cp "$root/runs/$slug/$f" "$log/$f.at-tui"
+    done
+    [ -f "$root/runs/$slug/oc.password" ] && stat -c %a "$root/runs/$slug/oc.password" > "$log/password.mode"
+    printf '%s\n' "$@" > "$log/tui.args"
+    printf '%s\n' "${OPENCODE_PASSWORD:-}" > "$log/tui.password"
+    exit 0 ;;
+esac
+OCPVSTUB
+chmod +x "$OCPV/opencode"
+cat > "$OCPV/curl" <<'OCPVCURL'
+#!/usr/bin/env bash
+log=${OCPV:?}
+printf '%s\n' "$*" >> "$log/curl.calls"
+# Only the health check reads its config from stdin; any other call would block on a terminal.
+case " $* " in *" -K "*) cat >> "$log/curl.stdin" ;; esac
+[ -z "${OCPV_CURL_FAIL:-}" ] || exit 7
+exit 0
+OCPVCURL
+chmod +x "$OCPV/curl"
+pvbase=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid" "$WS/runs/$slug/server.log"
+x=0; out=$(OCPV="$OCPV" PATH="$OCPV:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCPV/state" \
+  WS_OPENCODE_LINE=2 WS_OC_PORT=$pvbase WS_RUN_EVENTS="$OCPV/events" "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+# The private server is started in the background and writes its record while the TUI runs: wait for the whole record
+# (its last field) and the pid before reading either, so a server that has not been scheduled yet is not read as absent.
+wait_for grep -q '^cwd=' "$OCPV/serve.env" || true
+wait_for test -s "$OCPV/serve.pid" || true
+pvport=$(sed -n 's/^port=//p' "$OCPV/serve.env" 2>/dev/null) || true
+pvpass=$(sed -n 's/^password=//p' "$OCPV/serve.env" 2>/dev/null) || true
+pvpid=$(cat "$OCPV/serve.pid" 2>/dev/null) || true
+{ [ "$x" = 0 ] && [ -n "$pvport" ] && [ -n "$pvpass" ] \
+  && grep -qx "project=$slug" "$OCPV/serve.env" && grep -qx 'chat_dir=none' "$OCPV/serve.env" \
+  && grep -qx 'disable=none' "$OCPV/serve.env" && grep -qx 'events=none' "$OCPV/serve.env" \
+  && [ "$(cat "$OCPV/oc.port.at-tui" 2>/dev/null)" = "$pvport" ] \
+  && [ "$(cat "$OCPV/oc.password.at-tui" 2>/dev/null)" = "$pvpass" ] \
+  && [ "$(cat "$OCPV/password.mode" 2>/dev/null)" = 600 ] \
+  && grep -qxF "user = \"opencode:$pvpass\"" "$OCPV/curl.stdin" \
+  && ! grep -qF "$pvpass" "$OCPV/curl.calls" \
+  && grep -q -- "-K -" "$OCPV/curl.calls" \
+  && [ "$(sed -n '1p' "$OCPV/tui.args")" = --server ] \
+  && [ "$(sed -n '2p' "$OCPV/tui.args")" = "http://127.0.0.1:$pvport" ] \
+  && [ "$(cat "$OCPV/tui.password")" = "$pvpass" ] \
+  && ! grep -q 'using the shared 2.x service' <<< "$out" && [ ! -s "$OCPV/calls" ] \
+  && [ -f "$WS/runs/$slug/server.log" ] \
+  && [ ! -e "$WS/runs/$slug/oc.port" ] && [ ! -e "$WS/runs/$slug/oc.password" ] \
+  && [ ! -e "$WS/runs/$slug/server.pid" ] && [ -z "$(compgen -G "$OCRUNS/$slug/tab.*")" ] \
+  && { [ -z "$pvpid" ] || ! kill -0 "$pvpid" 2>/dev/null; }; } \
+  && echo "ws oc 2.x runs a private server, records its port and password, attaches the TUI and stops it on exit ok" \
+  || { echo "ws oc 2.x private server FAILED (exit $x): $out"; echo "serve=[$(cat "$OCPV/serve.env" 2>/dev/null)]"; exit 1; }
+# A private server that does not come up falls back to the shared service, with one warning that names the path that
+# ran. The stand-in serve exits at once, so the launcher's bounded wait ends before it polls.
+rm -f "$OCPV/serve.env" "$OCPV/serve.pid" "$OCPV"/oc.*.at-tui "$OCPV/tui.args" "$OCPV/calls" "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid"
+x=0; out=$(OCPV="$OCPV" OCPV_CURL_FAIL=1 PATH="$OCPV:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCPV/state-fail" \
+  WS_OPENCODE_LINE=2 WS_OC_PORT=$pvbase WS_OC_SERVER_WAIT=1 "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+{ [ "$x" = 0 ] && grep -q "ws oc: the session server did not answer on port .*; using the shared 2.x service instead" <<< "$out" \
+  && grep -q "service set port" "$OCPV/calls" && [ ! -e "$WS/runs/$slug/oc.password" ]; } \
+  && echo "ws oc 2.x falls back to the shared service with one warning when the private server fails ok" \
+  || { echo "ws oc 2.x server fallback FAILED (exit $x): $out calls=[$(cat "$OCPV/calls" 2>/dev/null)]"; exit 1; }
+rm -f "$OCRUNS/$slug"/tab.* "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid"
+# A launch after a crashed tab (a live server record with no tab) prunes that server before starting its own.
+sleep 30 & pvold=$!
+printf '%s\n' "$pvold" > "$WS/runs/$slug/server.pid"
+printf '5999\n' > "$WS/runs/$slug/oc.port"
+printf 'old-password\n' > "$WS/runs/$slug/oc.password"
+rm -f "$OCPV/serve.env" "$OCPV/serve.pid" "$OCPV"/oc.*.at-tui "$OCPV/tui.args" "$OCPV/calls"
+x=0; out=$(OCPV="$OCPV" PATH="$OCPV:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCPV/state-prune" \
+  WS_OPENCODE_LINE=2 WS_OC_PORT=$pvbase "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+prunepid=$(cat "$OCPV/serve.pid" 2>/dev/null) || true
+{ [ "$x" = 0 ] && [ "$(sed -n 's/^password=//p' "$OCPV/serve.env")" != old-password ] \
+  && ! kill -0 "$pvold" 2>/dev/null && [ -n "$prunepid" ]; } \
+  && echo "ws oc 2.x prunes a crashed tab's server record before starting its own ok" \
+  || { echo "ws oc 2.x prune FAILED (exit $x): out=$out serve=[$(cat "$OCPV/serve.env" 2>/dev/null)]"; kill "$pvold" 2>/dev/null; exit 1; }
+kill "$pvold" 2>/dev/null || true; wait "$pvold" 2>/dev/null || true
+rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid"
+# The shared-service fallback prunes a crashed private tab's records before it starts; otherwise the stale
+# oc.password outranks the service at wake time. A private launch skips this only while a live tab owns the records.
+sleep 30 & pvcrash=$!
+printf '%s\n' "$pvcrash" > "$WS/runs/$slug/server.pid"
+printf '5998\n' > "$WS/runs/$slug/oc.port"
+printf 'stale-password\n' > "$WS/runs/$slug/oc.password"
+: > "$OCPV/calls"
+x=0; out=$(OCPV="$OCPV" PATH="$OCPV:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCPV/state-shared-prune" \
+  WS_OPENCODE_LINE=2 WS_OC_PORT=$pvbase WS_OC_SESSION_SERVER=0 "$WS/bin/ws" oc "$slug" 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! kill -0 "$pvcrash" 2>/dev/null && [ ! -e "$WS/runs/$slug/oc.password" ] \
+  && grep -q "service set port" "$OCPV/calls"; } \
+  && echo "ws oc 2.x shared fallback prunes a crashed private server's records first ok" \
+  || { echo "ws oc 2.x shared prune FAILED (exit $x): $out"; kill "$pvcrash" 2>/dev/null; exit 1; }
+kill "$pvcrash" 2>/dev/null || true; wait "$pvcrash" 2>/dev/null || true
+rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid"
+# Two tabs on one project, the second started with --force: each launch stops only the server it started, and removes
+# the shared records only while server.pid still names that server. Quitting the first tab therefore leaves the
+# second tab's live server and its records for that tab's own cleanup and for its wakes.
+OCT=$(mktemp -d)
+cat > "$OCT/opencode" <<'OCTSTUB'
+#!/usr/bin/env bash
+log=${OCT:?}
+case "$1" in
+  --version) echo "opencode v2.2.7"; exit 0 ;;
+  serve)
+    port=""; prev=""
+    for a in "$@"; do
+      case "$a" in
+        --port=*) port="${a#--port=}" ;;
+        *) [ "$prev" = --port ] && port="$a" ;;
+      esac
+      prev="$a"
+    done
+    printf 'port=%s\npassword=%s\npid=%s\n' "$port" "${OPENCODE_PASSWORD:-}" "$$" > "$log/serve.$port.env"
+    exec sleep 60 ;;
+  service) printf 'service %s\n' "$*" >> "$log/calls"; exit 0 ;;
+  *)
+    port="${2##*:}"
+    printf '%s\n' "$$" > "$log/tui.$port.pid"
+    exec sleep 60 ;;
+esac
+OCTSTUB
+chmod +x "$OCT/opencode"
+printf '#!/usr/bin/env bash\ncase " $* " in *" -K "*) cat >/dev/null ;; esac\nexit 0\n' > "$OCT/curl"
+chmod +x "$OCT/curl"
+oneport=$((pvbase + 10)); twoport=$((pvbase + 11))
+rm -f "$WS/runs/$slug/oc.port" "$WS/runs/$slug/oc.password" "$WS/runs/$slug/server.pid"
+rm -rf "$WS/runs/$slug/tabs"
+env OCT="$OCT" PATH="$OCT:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCT/state" WS_OPENCODE_LINE=2 \
+  "$WS/bin/ws" oc "$slug" --port "$oneport" >"$OCT/one.log" 2>&1 & onepid=$!
+n=0; while [ ! -s "$OCT/tui.$oneport.pid" ] && [ "$n" -lt 200 ]; do n=$((n + 1)); sleep 0.05; done
+env OCT="$OCT" PATH="$OCT:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCT/state" WS_OPENCODE_LINE=2 \
+  "$WS/bin/ws" oc "$slug" --force --port "$twoport" >"$OCT/two.log" 2>&1 & twopid=$!
+n=0; while [ ! -s "$OCT/tui.$twoport.pid" ] && [ "$n" -lt 200 ]; do n=$((n + 1)); sleep 0.05; done
+oneserve=$(sed -n 's/^pid=//p' "$OCT/serve.$oneport.env" 2>/dev/null) || true
+twoserve=$(sed -n 's/^pid=//p' "$OCT/serve.$twoport.env" 2>/dev/null) || true
+onepass=$(sed -n 's/^password=//p' "$OCT/serve.$oneport.env" 2>/dev/null) || true
+twopass=$(sed -n 's/^password=//p' "$OCT/serve.$twoport.env" 2>/dev/null) || true
+onetui=$(cat "$OCT/tui.$oneport.pid" 2>/dev/null) || true
+twotui=$(cat "$OCT/tui.$twoport.pid" 2>/dev/null) || true
+onetabport=$(head -n 1 "$WS/runs/$slug/tabs/$onepid.port" 2>/dev/null) || true
+twotabport=$(head -n 1 "$WS/runs/$slug/tabs/$twopid.port" 2>/dev/null) || true
+onetabpass=$(head -n 1 "$WS/runs/$slug/tabs/$onepid.password" 2>/dev/null) || true
+twotabpass=$(head -n 1 "$WS/runs/$slug/tabs/$twopid.password" 2>/dev/null) || true
+{ [ -n "$oneserve" ] && [ -n "$twoserve" ] && [ -n "$twopass" ] && [ -n "$onetui" ] && [ -n "$twotui" ] \
+  && [ "$(head -n 1 "$WS/runs/$slug/server.pid" 2>/dev/null)" = "$twoserve" ] \
+  && [ "$(head -n 1 "$WS/runs/$slug/oc.port" 2>/dev/null)" = "$twoport" ] \
+  && [ "$(head -n 1 "$WS/runs/$slug/oc.password" 2>/dev/null)" = "$twopass" ] \
+  && [ "$onetabport" = "$oneport" ] && [ "$twotabport" = "$twoport" ] \
+  && [ "$onetabpass" = "$onepass" ] && [ "$twotabpass" = "$twopass" ] \
+  && [ -n "$onetabpass" ] && [ "$onetabpass" != "$twotabpass" ] \
+  && [ "$(stat -c %a "$WS/runs/$slug/tabs/$onepid.password" 2>/dev/null)" = 600 ] \
+  && [ "$(stat -c %a "$WS/runs/$slug/tabs/$twopid.password" 2>/dev/null)" = 600 ] \
+  && [ -f "$WS_TAB_RUNS_ROOT/$slug/tab.$onepid" ] && [ -f "$WS_TAB_RUNS_ROOT/$slug/tab.$twopid" ]; } \
+  || { echo "ws oc 2.x two tabs did not both start: logs=[$(cat "$OCT/one.log" 2>/dev/null)][$(cat "$OCT/two.log" 2>/dev/null)] ports=[$onetabport/$twotabport] passes=[$onetabpass/$twotabpass]"; kill "$onetui" "$twotui" 2>/dev/null; exit 1; }
+kill "$onetui" 2>/dev/null || true; wait "$onepid" 2>/dev/null || true
+{ ! kill -0 "$oneserve" 2>/dev/null && kill -0 "$twoserve" 2>/dev/null \
+  && [ "$(head -n 1 "$WS/runs/$slug/server.pid" 2>/dev/null)" = "$twoserve" ] \
+  && [ ! -e "$WS/runs/$slug/tabs/$onepid.port" ] && [ ! -e "$WS/runs/$slug/tabs/$onepid.password" ] \
+  && [ "$(head -n 1 "$WS/runs/$slug/tabs/$twopid.port" 2>/dev/null)" = "$twoport" ] \
+  && [ "$(head -n 1 "$WS/runs/$slug/tabs/$twopid.password" 2>/dev/null)" = "$twotabpass" ] \
+  && [ ! -e "$WS_TAB_RUNS_ROOT/$slug/tab.$onepid" ] && [ -f "$WS_TAB_RUNS_ROOT/$slug/tab.$twopid" ]; } \
+  && echo "ws oc 2.x quitting the first of two tabs leaves the second tab's server and records ok" \
+  || { echo "ws oc 2.x two-tab first cleanup FAILED: oneserve=$oneserve alive=$(kill -0 "$oneserve" 2>/dev/null && echo yes || echo no) twoserve=$twoserve alive=$(kill -0 "$twoserve" 2>/dev/null && echo yes || echo no) record=$(head -n 1 "$WS/runs/$slug/server.pid" 2>/dev/null) tabfiles=[$(compgen -G "$WS/runs/$slug/tabs/*")]"; kill "$twotui" 2>/dev/null; exit 1; }
+kill "$twotui" 2>/dev/null || true; wait "$twopid" 2>/dev/null || true
+{ ! kill -0 "$twoserve" 2>/dev/null && [ ! -e "$WS/runs/$slug/server.pid" ] \
+  && [ ! -e "$WS/runs/$slug/oc.port" ] && [ ! -e "$WS/runs/$slug/oc.password" ] \
+  && [ -z "$(compgen -G "$WS/runs/$slug/tabs/*")" ] \
+  && [ -z "$(compgen -G "$WS_TAB_RUNS_ROOT/$slug/tab.*")" ]; } \
+  && echo "ws oc 2.x the last tab's cleanup stops its server and removes the records ok" \
+  || { echo "ws oc 2.x two-tab last cleanup FAILED: twoserve=$twoserve alive=$(kill -0 "$twoserve" 2>/dev/null && echo yes || echo no) tabfiles=[$(compgen -G "$WS/runs/$slug/tabs/*")]"; exit 1; }
+rm -rf "$OCT"
+# --print shows the private server and the attach line, records nothing, and names no service command.
+out=$(OCPV="$OCPV" PATH="$OCPV:$PATH" XDG_CONFIG_HOME="$OC" XDG_STATE_HOME="$OCPV/state-print" \
+  WS_OPENCODE_LINE=2 WS_OC_PORT=$pvbase "$WS/bin/ws" oc "$slug" --print 2>&1 || true)
+{ grep -q 'opencode serve --port 4096 --hostname 127.0.0.1' <<< "$out" || grep -q 'opencode serve --port ' <<< "$out"; } \
+  && grep -q 'opencode --server http://127.0.0.1:' <<< "$out" \
+  && ! grep -q 'service set port' <<< "$out" && [ ! -e "$WS/runs/$slug/oc.port" ] \
+  && echo "ws oc 2.x --print shows its own server and attach line and records nothing ok" \
+  || { echo "ws oc 2.x private --print FAILED: $out"; exit 1; }
+rm -rf "$OCPV" "$WS/runs/$slug/oc.password"
+# WS_OPENCODE_BIN must reach every client and server call in the launch path, and --print must show the resolved path;
+# the focused --oc-selector case runs the same checks with its own stand-ins.
+ocsel_out=$(bash "$WS/scripts/selftest.sh" --oc-selector 2>&1) \
+  && printf '%s\n' "$ocsel_out" \
+  || { echo "ws oc client-selector cases FAILED:"; printf '%s\n' "$ocsel_out"; exit 1; }
+# The oc cases' scratch tab root ends here: the chat fixture's copy writes its own runs/chat record.
+rm -rf "$OCRUNS"; unset WS_TAB_RUNS_ROOT
+# ws chat: a conversation session runs on agents/chat.md with the folder's own config discovery disabled, records its
+# port under runs/chat, and refuses a folder inside a registered project or a worktree of one before creating it. The
+# fixture workspace is a copy, so its runs/chat is scratch and the real chat session's records are never touched.
+CH="$OC/chat"; mkdir -p "$CH/ws/bin" "$CH/ws/scripts" "$CH/ws/agents" "$CH/ws/.opencode" "$CH/ws/projects" "$CH/home"
+cp "$WS/bin/ws" "$CH/ws/bin/ws"
+cp "$WS/scripts/lib.sh" "$WS/scripts/opencode-perms.sh" "$WS/scripts/oc-service-password.sh" "$CH/ws/scripts/"
+cp "$WS/config.sh" "$CH/ws/config.sh"
+cp "$WS/agents/chat.md" "$CH/ws/agents/"
+cp -a "$WS/.opencode/plugins-2x" "$WS/.opencode/plugins-1x" "$CH/ws/.opencode/"
+chmod +x "$CH/ws/bin/ws" "$CH/ws/scripts/"*.sh
+printf 'PROJECT_PATH="%s"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n' "$T" > "$CH/ws/projects/$slug.conf"
+chatbase=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+# The busy listener holds the port for the whole chat section: the case expects chatbase + 1, and a slow, loaded run
+# must not outlive it and free chatbase underneath the assertion.
+python3 -c 'import socket, sys, time; s=socket.socket(); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(600)' "$chatbase" & chatbusy=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do (exec 3<>"/dev/tcp/127.0.0.1/$chatbase") 2>/dev/null && break; sleep 0.2; done
+CHATENV=(HOME="$CH/home" XDG_CONFIG_HOME="$CH/home/.config" XDG_STATE_HOME="$CH/home/.local/state" WS_OPENCODE_LINE=2 WS_OC_PORT="$chatbase" WS_OC_SESSION_SERVER=0)
+x=0; out=$(env "${CHATENV[@]}" WS_PROJECT="$slug" WS_RUN_EVENTS="$CH/events" "$CH/ws/bin/ws" chat --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && [ -d "$CH/home/chats" ] && [ "$(cat "$CH/ws/runs/chat/oc.port")" = "$((chatbase + 1))" ] \
+  && grep -q 'the working directory the session was started in' "$CH/ws/agents/chat.md" \
+  && ! grep -qE 'Write only under .*~/chats' "$CH/ws/agents/chat.md" \
+  && jq -e --arg f "$CH/ws/agents/chat.md" '.instructions == [$f]' "$CH/ws/runs/chat/oc.config.json" >/dev/null \
+  && jq -e --arg d "$CH/ws/.opencode/plugins-2x" '.plugins == [$d] and .plugin == null' "$CH/ws/runs/chat/oc.config.json" >/dev/null \
+  && jq -e --arg d "$CH/home/chats/**" '([.permissions[] | select(.action == "edit" and .resource == "*") | .effect] | last) == "deny"
+       and ([.permissions[] | select(.action == "edit" and .effect == "allow") | .resource] == [$d])' "$CH/ws/runs/chat/oc.config.json" >/dev/null \
+  && ! grep -q 'AGENTS.md\|lessons/' "$CH/ws/runs/chat/oc.config.json" \
+  && grep -q 'OPENCODE_CONFIG_PROJECT_DISABLE=1' <<< "$out" \
+  && grep -q 'unset WS_PROJECT WS_RUN_EVENTS' <<< "$out" \
+  && ! grep -q 'WS_PROJECT=' <<< "$out"; } \
+  && echo "ws chat --print names the session folder, keeps only agents/chat.md, records the port and clears a project env ok" \
+  || { echo "ws chat --print FAILED (exit $x): $out"; jq . "$CH/ws/runs/chat/oc.config.json" 2>/dev/null; kill "$chatbusy" 2>/dev/null; exit 1; }
+x=0; out=$(env "${CHATENV[@]}" "$CH/ws/bin/ws" chat "$T" --print 2>&1) || x=$?
+{ [ "$x" = 1 ] && grep -q "registered project $slug" <<< "$out"; } \
+  && echo "ws chat refuses a registered project path and names the project ok" \
+  || { echo "ws chat project refusal FAILED (exit $x): $out"; kill "$chatbusy" 2>/dev/null; exit 1; }
+x=0; out=$(env "${CHATENV[@]}" "$CH/ws/bin/ws" chat "$T/newdir" --print 2>&1) || x=$?
+{ [ "$x" = 1 ] && grep -q "registered project $slug" <<< "$out" && [ ! -e "$T/newdir" ]; } \
+  && echo "ws chat refuses a registered project subfolder without creating it ok" \
+  || { echo "ws chat project subfolder refusal FAILED (exit $x, newdir $([ -e "$T/newdir" ] && echo present || echo absent)): $out"; kill "$chatbusy" 2>/dev/null; exit 1; }
+git -C "$T" worktree add -q -b agent/chat-guard "$CH/wt" main
+x=0; out=$(env "${CHATENV[@]}" "$CH/ws/bin/ws" chat "$CH/wt" --print 2>&1) || x=$?
+{ [ "$x" = 1 ] && grep -q "registered project $slug" <<< "$out"; } \
+  && echo "ws chat refuses a worktree of a registered project and names the project ok" \
+  || { echo "ws chat worktree refusal FAILED (exit $x): $out"; kill "$chatbusy" 2>/dev/null; exit 1; }
+git -C "$T" worktree remove --force "$CH/wt"
+x=0; out=$(env "${CHATENV[@]}" "$CH/ws/bin/ws" chat "$CH/home/elsewhere" --print 2>&1) || x=$?
+{ [ "$x" = 0 ] && [ -d "$CH/home/elsewhere" ] \
+  && grep -q 'the working directory the session was started in' "$CH/ws/agents/chat.md" \
+  && ! grep -qE 'Write only under .*~/chats' "$CH/ws/agents/chat.md" \
+  && jq -e --arg d "$CH/home/elsewhere/**" '([.permissions[] | select(.action == "edit" and .resource == "*") | .effect] | last) == "deny"
+       and ([.permissions[] | select(.action == "edit" and .effect == "allow") | .resource] == [$d])' "$CH/ws/runs/chat/oc.config.json" >/dev/null; } \
+  && echo "ws chat accepts a folder outside every project and allows edits only there ok" \
+  || { echo "ws chat outside folder FAILED (exit $x): $out"; jq . "$CH/ws/runs/chat/oc.config.json" 2>/dev/null; kill "$chatbusy" 2>/dev/null; exit 1; }
+x=0; out=$(env HOME="$CH/home" XDG_CONFIG_HOME="$CH/home/.config" XDG_STATE_HOME="$CH/home/.local/state" WS_OPENCODE_LINE=1 WS_OC_PORT="$chatbase" "$CH/ws/bin/ws" chat --print 2>&1) || x=$?
+# The config is the artifact: wait until the launcher has moved it into place before reading it, so a slow write is not
+# read mid-file. The assertion below is unchanged.
+wait_for test -s "$CH/ws/runs/chat/oc.config.1x.json" || true
+{ [ "$x" = 0 ] && jq -e --arg f "$CH/ws/agents/chat.md" '.instructions == [$f] and (.plugin | length) == 3 and .plugins == null' "$CH/ws/runs/chat/oc.config.1x.json" >/dev/null \
+  && grep -q 'OPENCODE_CONFIG_PROJECT_DISABLE=1' <<< "$out" \
+  && grep -q 'unset WS_PROJECT WS_RUN_EVENTS' <<< "$out" \
+  && grep -q -- "--port $((chatbase + 1)) --hostname 127.0.0.1" <<< "$out"; } \
+  && echo "ws chat 1.x writes agents/chat.md, carries the project-disable switch and clears a project env ok" \
+  || { echo "ws chat 1.x config FAILED (exit $x): $out"; echo "config:"
+       cat "$CH/ws/runs/chat/oc.config.1x.json" 2>/dev/null; kill "$chatbusy" 2>/dev/null; exit 1; }
+# A folder with its own AGENTS.md and opencode.json: the launched client gets the switch and no project pin, and
+# the config still names only agents/chat.md. The stand-in records its environment and the workdir it was run in.
+mkdir -p "$CH/box" "$CH/ocbin"
+printf '# Box brief\n' > "$CH/box/AGENTS.md"
+printf '{"instructions":["AGENTS.md"]}\n' > "$CH/box/opencode.json"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/calls"\ncase "$1" in service) printf "tab_pid=%%s\\ntab_slug=%%s\\n" "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" > "%s/service.env"; exit 0 ;; esac\n{ printf "chat_dir=%%s\\n" "${WS_CHAT_DIR:-none}"; printf "workspace=%%s\\n" "${WS_CHAT_WORKSPACE:-none}"; printf "project=%%s\\n" "${WS_PROJECT:-none}"; printf "events=%%s\\n" "${WS_RUN_EVENTS:-none}"; printf "project_disable=%%s\\n" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}"; printf "pid=%%s\\n" "$$"; printf "tab_pid=%%s\\n" "${WS_TAB_PID:-none}"; printf "tab_slug=%%s\\n" "${WS_TAB_SLUG:-none}"; printf "cwd=%%s\\n" "$PWD"; } > "%s/run.env"\nexit 0\n' "$CH" "$CH" "$CH" > "$CH/ocbin/opencode"
+chmod +x "$CH/ocbin/opencode"
+x=0; out=$(env "${CHATENV[@]}" PATH="$CH/ocbin:$PATH" WS_PROJECT="$slug" WS_RUN_EVENTS="$CH/events" "$CH/ws/bin/ws" chat "$CH/box" 2>&1) || x=$?
+{ [ "$x" = 0 ] && [ -s "$CH/run.env" ] \
+  && grep -qxF "chat_dir=$CH/box" "$CH/run.env" \
+  && grep -qxF "workspace=$CH/ws" "$CH/run.env" \
+  && grep -qxF 'project=none' "$CH/run.env" \
+  && grep -qxF 'events=none' "$CH/run.env" \
+  && grep -qxF 'project_disable=1' "$CH/run.env" \
+  && grep -qxF "cwd=$CH/box" "$CH/run.env" \
+  && [ "$(sed -n 's/^tab_pid=//p' "$CH/run.env")" = "$(sed -n 's/^pid=//p' "$CH/run.env")" ] \
+  && grep -qxF 'tab_slug=chat' "$CH/run.env" \
+  && [ "$(sed -n 's/^tab_pid=//p' "$CH/service.env")" = "$(sed -n 's/^pid=//p' "$CH/run.env")" ] \
+  && grep -qxF 'tab_slug=chat' "$CH/service.env" \
+  && jq -e --arg f "$CH/ws/agents/chat.md" '.instructions == [$f]' "$CH/ws/runs/chat/oc.config.json" >/dev/null \
+  && ! grep -q "$CH/box/AGENTS.md\|$CH/box/opencode.json" "$CH/ws/runs/chat/oc.config.json"; } \
+  && echo "ws chat launch sets the switch, drops an ambient AGENTS.md/opencode.json and carries no project env ok" \
+  || { echo "ws chat ambient fixture FAILED (exit $x): $out"; cat "$CH/run.env" 2>/dev/null; kill "$chatbusy" 2>/dev/null; exit 1; }
+# The launcher records the chat tab before it execs the client, so a project launch can refuse while a chat tab is
+# live. The client keeps the launcher's pid, so tab.<pid> names the client; a stand-in that sleeps lets the case read
+# that pid's start time while it is live.
+CHTB=$(mktemp -d)
+printf '#!/usr/bin/env bash\ncase "$1" in service) exit 0 ;; esac\nprintf "%%s" "$$" > "%s/pid"\nsleep 30\n' "$CHTB" > "$CHTB/opencode"
+chmod +x "$CHTB/opencode"
+env "${CHATENV[@]}" PATH="$CHTB:$PATH" "$CH/ws/bin/ws" chat "$CH/box" > "$CHTB/launch.log" 2>&1 & chattabpid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s "$CHTB/pid" ] && break; sleep 0.1; done
+recpid=$(cat "$CHTB/pid" 2>/dev/null) || recpid=""
+chatstarted=""
+[ -z "$recpid" ] || chatstarted=$(ps -o lstart= -p "$recpid" 2>/dev/null | sed 's/^ *//;s/  */ /g') || true
+{ [ -n "$recpid" ] && [ "$recpid" = "$chattabpid" ] && [ -f "$CH/ws/runs/chat/tab.$recpid" ] \
+  && [ "$(cat "$CH/ws/runs/chat/tab.$recpid")" = "$chatstarted" ]; } \
+  && echo "ws chat records the pid and start time of the client it execs ok" \
+  || { echo "ws chat tab record FAILED: launcher=[$chattabpid] standin=[$recpid] record=[$(cat "$CH/ws/runs/chat/tab.$recpid" 2>/dev/null)] started=[$chatstarted]"
+       echo "launch: $(cat "$CHTB/launch.log" 2>/dev/null)"; kill "$chattabpid" 2>/dev/null; exit 1; }
+kill "$chattabpid" 2>/dev/null || true; wait "$chattabpid" 2>/dev/null || true
+rm -rf "$CHTB"; rm -f "$CH/ws/runs/chat"/tab.*
+# A live project tab refuses ws chat before the one shared service is re-pointed: exit 3, naming that project's pid and
+# start time, with no service set port call. --force does not bypass it. A stale record is deleted and the launch goes on.
+mkdir -p "$CH/ws/runs/$slug"
+sleep 30 & chatprojpid=$!
+chatprojstarted=$(ps -o lstart= -p "$chatprojpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$chatprojstarted" > "$CH/ws/runs/$slug/tab.$chatprojpid"
+: > "$CH/calls"
+x=0; out=$(env "${CHATENV[@]}" PATH="$CH/ocbin:$PATH" "$CH/ws/bin/ws" chat "$CH/box" 2>&1) || x=$?
+{ [ "$x" = 3 ] && grep -qF "ws chat: $slug already has a live tab (pid $chatprojpid, started $chatprojstarted);" <<< "$out" \
+  && grep -qF "close the $slug tab before starting a chat session" <<< "$out" \
+  && ! grep -q 'service set port' "$CH/calls"; } \
+  && echo "ws chat 2.x refuses a live project tab before the service port is set, naming its pid and start time ok" \
+  || { echo "ws chat live project refusal FAILED (exit $x): $out calls=[$(cat "$CH/calls" 2>/dev/null)]"; kill "$chatprojpid" 2>/dev/null; exit 1; }
+: > "$CH/calls"
+x=0; out=$(env "${CHATENV[@]}" PATH="$CH/ocbin:$PATH" "$CH/ws/bin/ws" chat "$CH/box" --force 2>&1) || x=$?
+{ [ "$x" = 3 ] && grep -qF "$slug already has a live tab" <<< "$out" && ! grep -q 'service set port' "$CH/calls"; } \
+  && echo "ws chat 2.x --force does not bypass a live project tab ok" \
+  || { echo "ws chat --force live project FAILED (exit $x): $out calls=[$(cat "$CH/calls" 2>/dev/null)]"; kill "$chatprojpid" 2>/dev/null; exit 1; }
+kill "$chatprojpid" 2>/dev/null || true; wait "$chatprojpid" 2>/dev/null || true
+: > "$CH/calls"
+x=0; out=$(env "${CHATENV[@]}" PATH="$CH/ocbin:$PATH" "$CH/ws/bin/ws" chat "$CH/box" 2>&1) || x=$?
+{ [ "$x" = 0 ] && grep -q 'service set port' "$CH/calls" && [ ! -e "$CH/ws/runs/$slug/tab.$chatprojpid" ]; } \
+  && echo "ws chat 2.x starts once a project tab's record is stale and deletes it ok" \
+  || { echo "ws chat stale project record FAILED (exit $x): $out calls=[$(cat "$CH/calls" 2>/dev/null)] record=[$(cat "$CH/ws/runs/$slug/tab.$chatprojpid" 2>/dev/null)]"; kill "$chatbusy" 2>/dev/null; exit 1; }
+rm -f "$CH/ws/runs/chat"/tab.*
+# The chat shared fallback prunes a crashed private chat tab's records before it starts, so a stale oc.password does
+# not outrank the service at wake time.
+sleep 30 & chcrash=$!
+printf '%s\n' "$chcrash" > "$CH/ws/runs/chat/server.pid"
+printf '5997\n' > "$CH/ws/runs/chat/oc.port"
+printf 'stale-chat-password\n' > "$CH/ws/runs/chat/oc.password"
+: > "$CH/calls"
+x=0; out=$(env "${CHATENV[@]}" PATH="$CH/ocbin:$PATH" "$CH/ws/bin/ws" chat "$CH/box" 2>&1) || x=$?
+{ [ "$x" = 0 ] && ! kill -0 "$chcrash" 2>/dev/null && [ ! -e "$CH/ws/runs/chat/oc.password" ] \
+  && grep -q 'service set port' "$CH/calls"; } \
+  && echo "ws chat 2.x shared fallback prunes a crashed private server's records first ok" \
+  || { echo "ws chat 2.x shared prune FAILED (exit $x): $out calls=[$(cat "$CH/calls" 2>/dev/null)]"; kill "$chcrash" 2>/dev/null; exit 1; }
+kill "$chcrash" 2>/dev/null || true; wait "$chcrash" 2>/dev/null || true
+rm -f "$CH/ws/runs/chat/oc.port" "$CH/ws/runs/chat/oc.password" "$CH/ws/runs/chat/server.pid"
+# ws chat takes the same per-session server: its own port and password under runs/chat, the server started in the
+# chat folder with the project-discovery switch, and the TUI attached to it.
+CHPV=$(mktemp -d)
+cat > "$CHPV/opencode" <<'CHPVSTUB'
+#!/usr/bin/env bash
+log=${OCPV:?}
+case "$1" in
+  --version) echo "opencode v2.2.7"; exit 0 ;;
+  serve)
+    port=""; prev=""
+    for a in "$@"; do
+      case "$a" in
+        --port=*) port="${a#--port=}" ;;
+        *) [ "$prev" = --port ] && port="$a" ;;
+      esac
+      prev="$a"
+    done
+    printf 'port=%s\npassword=%s\nconfig=%s\nproject=%s\nchat_dir=%s\nchat_workspace=%s\ndisable=%s\nevents=%s\ntab_pid=%s\ntab_slug=%s\ncwd=%s\n' \
+      "$port" "${OPENCODE_PASSWORD:-}" "${OPENCODE_CONFIG:-}" "${WS_PROJECT:-none}" "${WS_CHAT_DIR:-none}" \
+      "${WS_CHAT_WORKSPACE:-none}" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" "${WS_RUN_EVENTS:-none}" \
+      "${WS_TAB_PID:-none}" "${WS_TAB_SLUG:-none}" "$PWD" > "$log/serve.env"
+    printf '%s\n' "$$" > "$log/serve.pid"
+    exec sleep 60 ;;
+  service) printf 'service %s\n' "$*" >> "$log/calls"; exit 0 ;;
+  *)
+    root="${WS_CHAT_WORKSPACE:-$PWD}"; slug="${WS_PROJECT:-chat}"
+    for f in oc.port oc.password server.pid; do
+      [ -f "$root/runs/$slug/$f" ] && cp "$root/runs/$slug/$f" "$log/$f.at-tui"
+    done
+    [ -f "$root/runs/$slug/oc.password" ] && stat -c %a "$root/runs/$slug/oc.password" > "$log/password.mode"
+    printf '%s\n' "$@" > "$log/tui.args"
+    printf '%s\n' "${OPENCODE_PASSWORD:-}" > "$log/tui.password"
+    exit 0 ;;
+esac
+CHPVSTUB
+chmod +x "$CHPV/opencode"
+cat > "$CHPV/curl" <<'CHPVCURL'
+#!/usr/bin/env bash
+log=${OCPV:?}
+printf '%s\n' "$*" >> "$log/curl.calls"
+case " $* " in *" -K "*) cat >> "$log/curl.stdin" ;; esac
+exit 0
+CHPVCURL
+chmod +x "$CHPV/curl"
+x=0; out=$(env "${CHATENV[@]}" WS_OC_SESSION_SERVER=1 OCPV="$CHPV" PATH="$CHPV:$PATH" "$CH/ws/bin/ws" chat "$CH/box" 2>&1) || x=$?
+# The private server is started in the background and writes its record while the TUI runs: wait for the whole record
+# (its last field) before reading it, so a server that has not been scheduled yet is not read as absent.
+wait_for grep -q '^cwd=' "$CHPV/serve.env" || true
+chvport=$(sed -n 's/^port=//p' "$CHPV/serve.env" 2>/dev/null) || true
+chvpass=$(sed -n 's/^password=//p' "$CHPV/serve.env" 2>/dev/null) || true
+{ [ "$x" = 0 ] && [ -n "$chvport" ] \
+  && grep -qx "chat_dir=$CH/box" "$CHPV/serve.env" && grep -qx "chat_workspace=$CH/ws" "$CHPV/serve.env" \
+  && grep -qx 'project=none' "$CHPV/serve.env" && grep -qx 'disable=1' "$CHPV/serve.env" \
+  && grep -qx 'events=none' "$CHPV/serve.env" && grep -qx "cwd=$CH/box" "$CHPV/serve.env" \
+  && grep -qx 'tab_slug=chat' "$CHPV/serve.env" \
+  && grep -qE '^tab_pid=[0-9]+$' "$CHPV/serve.env" \
+  && grep -q "^config=$CH/ws/runs/chat/oc.config.json$" "$CHPV/serve.env" \
+  && [ "$(cat "$CHPV/oc.port.at-tui" 2>/dev/null)" = "$chvport" ] \
+  && [ "$(cat "$CHPV/oc.password.at-tui" 2>/dev/null)" = "$chvpass" ] \
+  && [ "$(cat "$CHPV/password.mode" 2>/dev/null)" = 600 ] \
+  && grep -qxF "user = \"opencode:$chvpass\"" "$CHPV/curl.stdin" \
+  && ! grep -qF "$chvpass" "$CHPV/curl.calls" \
+  && [ "$(sed -n '1p' "$CHPV/tui.args")" = --server ] \
+  && [ "$(sed -n '2p' "$CHPV/tui.args")" = "http://127.0.0.1:$chvport" ] \
+  && [ ! -s "$CHPV/calls" ] && [ ! -e "$CH/ws/runs/chat/oc.password" ] \
+  && [ ! -e "$CH/ws/runs/chat/server.pid" ] && [ -z "$(compgen -G "$CH/ws/runs/chat/tab.*")" ]; } \
+  && echo "ws chat 2.x runs its own private server under runs/chat and stops it on exit ok" \
+  || { echo "ws chat 2.x private server FAILED (exit $x): $out serve=[$(cat "$CHPV/serve.env" 2>/dev/null)]"; rm -rf "$CHPV"; kill "$chatbusy" 2>/dev/null; exit 1; }
+rm -rf "$CHPV"
+kill "$chatbusy" 2>/dev/null || true; wait "$chatbusy" 2>/dev/null || true
 # A wake on 2.x goes to the port the one shared service is on, not the port a project's ws oc recorded: a second
 # project's launch moves the service and leaves the first project's oc.port stale. Each case runs wake_url with its
 # own state directory and a recorded port; the 1.x case must keep the recorded port despite a leftover service.json.
@@ -5449,6 +7851,76 @@ out3=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_i
 [ "$out1" = "http://127.0.0.1:4444" ] && [ "$out2" = "http://127.0.0.1:4444" ] && [ "$out3" = "http://127.0.0.1:4444" ] \
   && echo "wake_url falls back to the recorded port when the service url is missing, not http, or unparsable ok" \
   || { echo "wake_url unusable service url FAILED: $out1 / $out2 / $out3"; exit 1; }
+# A session that started its own server is named by runs/<slug>/oc.password. Its own port wins over the shared
+# service file; without the password the old shared-service order returns. A password with no port is a broken
+# session record and says so instead of silently sending the wake to the shared service.
+printf 'own-pw\n' > "$WS/runs/$slug/oc.password"
+printf '{"url":"http://127.0.0.1:5555","password":"pw"}\n' > "$WUL/state/opencode/service.json"
+out=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = "http://127.0.0.1:4444" ] \
+  && echo "wake_url takes the session's own server when oc.password exists ok" \
+  || { echo "wake_url own server FAILED: $out"; exit 1; }
+rm -f "$WS/runs/$slug/oc.password"
+out=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = "http://127.0.0.1:5555" ] \
+  && echo "wake_url returns to the shared service once oc.password is gone ok" \
+  || { echo "wake_url shared after own server FAILED: $out"; exit 1; }
+printf 'own-pw\n' > "$WS/runs/$slug/oc.password"
+rm -f "$WS/runs/$slug/oc.port"
+x=0; out=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 ) || x=$?
+{ [ "$x" != 0 ] && grep -q 'oc.password exists but runs/.*/oc.port is missing' <<< "$out"; } \
+  && echo "wake_url fails loud when the session has a password but no port ok" \
+  || { echo "wake_url own server no port FAILED (exit $x): $out"; exit 1; }
+rm -f "$WS/runs/$slug/oc.password"; echo 4444 > "$WS/runs/$slug/oc.port"
+# The caller's own live tab outranks the per-project records: tab A keeps its port after tab B rewrites oc.port and
+# oc.password, and a stale pid with no live tab record falls back to those project files.
+tabpid=$$
+tabstarted=$(ps -o lstart= -p "$tabpid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+mkdir -p "$WS/runs/$slug/tabs"
+printf '%s\n' "$tabstarted" > "$WS/runs/$slug/tab.$tabpid"
+printf '4477\n' > "$WS/runs/$slug/tabs/$tabpid.port"
+printf 'tab-a-pw\n' > "$WS/runs/$slug/tabs/$tabpid.password"
+printf '4444\n' > "$WS/runs/$slug/oc.port"
+printf 'tab-b-pw\n' > "$WS/runs/$slug/oc.password"
+printf '{"url":"http://127.0.0.1:5555","password":"pw"}\n' > "$WUL/state/opencode/service.json"
+out=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= WS_TAB_PID="$tabpid" WS_TAB_SLUG="$slug" \
+  WS_TAB_RUNS_ROOT="$WS/runs" wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = "http://127.0.0.1:4477" ] \
+  && echo "wake_url takes the caller's own live tab over the project's records ok" \
+  || { echo "wake_url own tab FAILED: $out"; exit 1; }
+out=$( ( XDG_STATE_HOME="$WUL/state" WS_OPENCODE_LINE=2 WS_WAKE_URL= WS_TAB_PID=999999 WS_TAB_SLUG="$slug" \
+  WS_TAB_RUNS_ROOT="$WS/runs" wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = "http://127.0.0.1:4444" ] \
+  && echo "wake_url falls back to the project records when the caller's tab pid is not live ok" \
+  || { echo "wake_url stale tab FAILED: $out"; exit 1; }
+rm -f "$WS/runs/$slug/tab.$tabpid" "$WS/runs/$slug/oc.password"
+rm -rf "$WS/runs/$slug/tabs"
+# oc_service_port reads the same file, key and filter wake_url does, so each case answers the port a wake would use:
+# a readable service file's port, or the recorded 4444 when the file is missing or holds a non-http url. The function
+# is read from lib.sh, so the case runs the code the launcher runs.
+ocp_fn=$(sed -n '/^oc_service_port()/,/^}/p' "$WS/scripts/lib.sh")
+OCPS=$(mktemp -d); mkdir -p "$OCPS/opencode"
+ocp_out() { RUNS="$WS/runs/$slug" SLUG="$slug" XDG_STATE_HOME="$OCPS" bash -c "$ocp_fn"'
+    oc_service_port'; }
+printf '{"url":"http://127.0.0.1:5555"}\n' > "$OCPS/opencode/service.json"
+out=$(ocp_out)
+wake=$( ( XDG_STATE_HOME="$OCPS" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = 5555 ] && [ "$wake" = "http://127.0.0.1:5555" ] \
+  && echo "oc_service_port takes the service file's port, as wake_url does ok" \
+  || { echo "oc_service_port service file FAILED: [$out] / $wake"; exit 1; }
+printf '{"url":"127.0.0.1:5555"}\n' > "$OCPS/opencode/service.json"
+out=$(ocp_out)
+wake=$( ( XDG_STATE_HOME="$OCPS" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = 4444 ] && [ "$wake" = "http://127.0.0.1:4444" ] \
+  && echo "oc_service_port falls back to the recorded port for a non-http service url, as wake_url does ok" \
+  || { echo "oc_service_port non-http url FAILED: [$out] / $wake"; exit 1; }
+rm -f "$OCPS/opencode/service.json"
+out=$(ocp_out)
+wake=$( ( XDG_STATE_HOME="$OCPS" WS_OPENCODE_LINE=2 WS_WAKE_URL= wake_url_in "$slug" ) 2>&1 || true)
+[ "$out" = 4444 ] && [ "$wake" = "http://127.0.0.1:4444" ] \
+  && echo "oc_service_port falls back to the recorded port with no service file, as wake_url does ok" \
+  || { echo "oc_service_port no service file FAILED: [$out] / $wake"; exit 1; }
+rm -rf "$OCPS"
 rm -f "$WS/runs/$slug/oc.port"; rm -rf "$WUL"
 # email audit: a personal author address fails; a noreply history passes; the identity is checked too.
 EA=$(mktemp -d); git -C "$EA" init -q
@@ -5464,6 +7936,14 @@ x=0; "$WS/scripts/email-audit.sh" --repo "$EC" --quiet >/dev/null 2>&1 || x=$?
 rm -rf "$EA" "$EC"
 # doctor --parity: each agent's structured-output probe, then OpenCode's web, browser and skill probes, with stand-ins. The
 # OpenCode ones start a stand-in `opencode serve` (a python http.server) because they speak the server's API, not the CLI.
+# It owns its scratch files under $T (none is shared with the body), so it runs beside the rest of the body on the
+# background runner once the body reaches this point.
+doctor_parity_cases() {
+# The new cases keep their receipts and pid files in one directory the release cases' `git add -A` ignores, so
+# they never become tracked entries the release scratch guard rejects. The suite's EXIT trap removes it with $T.
+parity_scratch="$T/.parity-scratch"; mkdir -p "$parity_scratch"
+[ ! -d "$T/.git" ] || { grep -qxF '.parity-scratch/' "$T/.git/info/exclude" 2>/dev/null \
+  || printf '.parity-scratch/\n' >> "$T/.git/info/exclude"; }
 mkdir -p "$T/pbin"; cat > "$T/pbin/claude" <<'PC'
 #!/bin/bash
 case " $* " in
@@ -5483,6 +7963,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 MODE = os.environ.get("OC_PROBE_MODE", "valid")
 WEB_MODE = os.environ.get("OC_WEB_MODE", "worked")
 SKILL_MODE = os.environ.get("OC_SKILL_MODE", "worked")
+# A 2.x server scans a location's skills and can answer the first list request with [].
+SKILL_LATE = os.environ.get("OC_SKILL_LATE", "")
+# The 2.4.5 server lists a location's skills only once a session exists there.
+SKILL_SESSION = os.environ.get("OC_SKILL_SESSION", "")
+# A real scan can list the user's skills before the project's own appears; the probe must wait for its id.
+SKILL_RACE = os.environ.get("OC_SKILL_RACE", "")
 SKILL_CALL_MODE = os.environ.get("OC_SKILL_CALL_MODE", "worked")
 BROWSER_MODE = os.environ.get("OC_BROWSER_MODE", "worked")
 # The 2.x stand-in's search provider: empty for the machine with none configured, which is the default.
@@ -5491,13 +7977,18 @@ if os.environ.get("OC_BROWSER_CONFIG"):
     with open(os.environ["OC_BROWSER_CONFIG"], "w", encoding="utf-8") as fh:
         fh.write(os.environ.get("OPENCODE_CONFIG_CONTENT", ""))
 
-def skills_on_disk(root):
+def skills_on_disk(root, with_id=True):
+    """The skills under root. 2.x lists a path-derived id with the frontmatter name; 1.x lists only the name."""
     found = []
     for path in glob.glob(os.path.join(root, "*", "SKILL.md")):
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         named = re.search(r"^name:\s*(\S+)", text, re.M)
-        found.append({"name": named.group(1) if named else os.path.basename(os.path.dirname(path)), "location": path, "content": text})
+        folder = os.path.basename(os.path.dirname(path))
+        skill = {"name": named.group(1) if named else folder, "location": path, "content": text}
+        if with_id:
+            skill["id"] = folder
+        found.append(skill)
     return found
 
 class Handler(BaseHTTPRequestHandler):
@@ -5530,7 +8021,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def skill_list(self):
+    def skill_list(self, deep):
+        """The list for a location. The 2.x route reads only location[directory], as the observed clients do."""
         if SKILL_MODE == "nolist":
             self.html()
             return
@@ -5538,8 +8030,32 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(500, {"name": "UnknownError"})
             return
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        project = skills_on_disk(os.path.join(query["directory"][0], ".opencode", "skills"))
-        user = skills_on_disk(os.path.expanduser("~/.claude/skills"))
+        if os.environ.get("OC_SKILL_RECEIPT"):
+            with open(os.environ["OC_SKILL_RECEIPT"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"path": self.path}) + "\n")
+        if deep:
+            directory = (query.get("location[directory]") or [None])[0]
+            if SKILL_SESSION and directory not in getattr(self.server, "skill_sessions", set()):
+                self.reply(200, [])
+                return
+            if SKILL_LATE:
+                self.server.skill_gets = getattr(self.server, "skill_gets", 0) + 1
+                if self.server.skill_gets == 1:
+                    self.reply(200, [])
+                    return
+        else:
+            directory = (query.get("directory") or [None])[0]
+        if SKILL_RACE:
+            # The first read of each spelling carries other skills and not the probe's own.
+            key = "location" if deep else "bare"
+            counts = getattr(self.server, "skill_race_gets", {})
+            counts[key] = counts.get(key, 0) + 1
+            self.server.skill_race_gets = counts
+            if counts[key] == 1:
+                self.reply(200, skills_on_disk(os.path.expanduser("~/.claude/skills"), with_id=deep))
+                return
+        project = skills_on_disk(os.path.join(directory, ".opencode", "skills"), with_id=deep) if directory else []
+        user = skills_on_disk(os.path.expanduser("~/.claude/skills"), with_id=deep)
         if SKILL_MODE == "noproject":
             project = []
         if SKILL_MODE == "nobody":
@@ -5563,6 +8079,8 @@ class Handler(BaseHTTPRequestHandler):
         text = body.get("text", "")
         if body.get("format"):
             self.server.messages = [{"structured": {"ok": True, "status": "ready"}}]
+        elif "Use the skill tool" in text:
+            self.skill_call_reply(body, text)
         else:
             if os.environ.get("OC_WEB_RECEIPT"):
                 with open(os.environ["OC_WEB_RECEIPT"], "a", encoding="utf-8") as fh:
@@ -5583,7 +8101,20 @@ class Handler(BaseHTTPRequestHandler):
                                  "message": "Web search provider is required", "field": "providerID"})
             return
         if path == "/api/session":
-            self.body()
+            body = self.body()
+            self.server.permission = body.get("permissions")
+            location = body.get("location") if isinstance(body.get("location"), dict) else {}
+            directory = location.get("directory")
+            # 2.x takes the session's project from the create body, not a query; the skill-call probe's
+            # stand-in then reads the skill from the same directory the skill tool would.
+            self.server.directory = directory
+            if directory:
+                sessions = getattr(self.server, "skill_sessions", set())
+                sessions.add(directory)
+                self.server.skill_sessions = sessions
+            if os.environ.get("OC_SKILL_SESSION_RECEIPT"):
+                with open(os.environ["OC_SKILL_SESSION_RECEIPT"], "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"path": path, "title": body.get("title"), "directory": directory}) + "\n")
             self.reply(200, {"data": {"id": "ses_probe"}})
             return
         if path == "/api/session/ses_probe/prompt":
@@ -5598,10 +8129,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authed():
             return
         if self.path.startswith("/api/"):
+            if self.path.split("?")[0] == "/api/skill":
+                self.skill_list(deep=True)
+                return
             self.api_get()
             return
         if self.path.startswith("/skill?"):
-            self.skill_list()
+            self.skill_list(deep=False)
             return
         if self.path == "/mcp":
             state = "failed" if BROWSER_MODE == "down" else "connected"
@@ -5657,10 +8191,17 @@ class Handler(BaseHTTPRequestHandler):
             parts = [{"type": "text", "text": marker}]
         elif SKILL_CALL_MODE == "nomarker":
             parts = [call, {"type": "text", "text": "done"}]
+        elif SKILL_CALL_MODE == "loaderror":
+            failed = {"type": "tool", "tool": "skill",
+                      "state": {"status": "error",
+                                "error": {"type": "tool.execution",
+                                          "message": "Unable to load skill " + skill["name"]}}}
+            parts = [failed, {"type": "text", "text": ""}]
         else:
             parts = [{"type": "text", "text": "I have no such tool."}]
-        last = {"info": {"role": "assistant"}, "parts": [parts[-1]]}
-        self.server.messages = [{"info": {"role": "assistant"}, "parts": parts}, last]
+        # 1.x reads `parts`; 2.x reads `content`. The stand-in carries both so either branch reads the same message.
+        last = {"info": {"role": "assistant"}, "parts": [parts[-1]], "content": [parts[-1]]}
+        self.server.messages = [{"info": {"role": "assistant"}, "parts": parts, "content": parts}, last]
         self.reply(200, last)
 
     def web_reply(self, body):
@@ -5764,9 +8305,10 @@ PY
 cat > "$T/pbin/opencode" <<'PO'
 #!/bin/bash
 case " $* " in
-  *" --version "*) echo "1.19.1"; exit 0 ;;
+  *" --version "*) echo "${OC_VERSION:-1.19.1}"; exit 0 ;;
   *" auth list "*) echo '● OpenCode Go api'; exit 0 ;;
-  *" serve "*) exec python3 "$OC_PROBE_SERVER" ;;
+  *" serve "*) [ -z "${OC_SERVE_ENV:-}" ] || printf '%s\n' "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" > "$OC_SERVE_ENV"
+               exec python3 "$OC_PROBE_SERVER" ;;
 esac
 exit 1
 PO
@@ -5902,12 +8444,14 @@ for bp in "${browser_pids[@]}"; do wait "$bp" || browser_fail=1; done
 # Skills on OpenCode: a throwaway project skill and every skill under ~/.claude/skills, read from the server's own
 # list, so a skill that does not load shows on one line and no prompt is spent. The stand-in reads the disk as the
 # real server does, so a throwaway doctor never wrote is not listed either.
-# The folder's name differs from the frontmatter's: the server lists a skill by the frontmatter.
+# The folder's name differs from the frontmatter's: 2.x lists the path-derived id and the name, while 1.x lists only the
+# name, so this fixture proves the name fallback on the line whose list carries no id.
 mkdir -p "$T/skillhome/.claude/skills/orchestrators-folder"
 printf -- '---\nname: two-orchestrators\ndescription: stand-in\n---\nBody.\n' > "$T/skillhome/.claude/skills/orchestrators-folder/SKILL.md"
 skill_check() { # <mode> <what to grep> <case name> [hint to grep]
   local out pid="$T/oc-skill-$1.pid"
-  out=$(HOME="$T/skillhome" OC_SKILL_MODE="$1" OC_WEB_RECEIPT="$T/oc-skill-$1.jsonl" parity_run valid "$pid")
+  out=$(HOME="$T/skillhome" WS_OPENCODE_LINE=1 OC_SKILL_MODE="$1" OC_WEB_RECEIPT="$T/oc-skill-$1.jsonl" \
+    parity_run valid "$pid")
   { grep -qF "$2" <<< "$out" && { [ -z "${4:-}" ] || grep -A1 '^warn  opencode skills' <<< "$out" | grep -qF "$4"; } \
     && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
     && echo "doctor --parity skill probe: $3 ok" \
@@ -5915,20 +8459,128 @@ skill_check() { # <mode> <what to grep> <case name> [hint to grep]
 }
 skill_empty_home() {
   local out pid="$T/oc-skill-emptyhome.pid"
-  out=$(HOME="$T/emptyhome" parity_run valid "$pid")
+  out=$(HOME="$T/emptyhome" WS_OPENCODE_LINE=1 parity_run valid "$pid")
   { grep -qF 'ok    opencode skills: loaded: a throwaway project skill and 0 of 0 user skills' <<< "$out" \
     && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
     && echo "doctor --parity skill probe: a machine with no user skills ok" \
     || { echo "doctor --parity skill probe no user skills FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; exit 1; }
 }
+# 2.4.5 answers the first list request for a location with [] while it scans; the probe must retry against a server that
+# honours only location[directory], and its receipt shows the retried request.
+skill_late_check() {
+  local out pid="$T/oc-skill-late.pid" receipt="$T/oc-skill-late.jsonl"
+  : > "$receipt"
+  out=$(HOME="$T/skillhome" WS_OPENCODE_LINE=2 OC_SKILL_MODE=worked OC_SKILL_LATE=1 OC_SKILL_RECEIPT="$receipt" \
+    OC_WEB_RECEIPT="$T/oc-skill-late-web.jsonl" parity_run valid "$pid")
+  { grep -qF 'ok    opencode skills: loaded: a throwaway project skill and 1 of 1 user skills (two-orchestrators)' <<< "$out" \
+    && grep -qF 'location%5Bdirectory%5D=' "$receipt" \
+    && [ "$(wc -l < "$receipt")" = 2 ] \
+    && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
+    && echo "doctor --parity skill probe: a first empty list on 2.x is retried ok" \
+    || { echo "doctor --parity skill probe first empty list FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; \
+         cat "$receipt" 2>/dev/null; exit 1; }
+}
+# The server can answer the first list request with the user's skills and add the project's own on a later read. A
+# probe that stops at the first non-empty list reports the throwaway missing; this one waits for its id.
+skill_race_check() {
+  local out pid="$parity_scratch/oc-skill-race.pid" receipt="$parity_scratch/oc-skill-race.jsonl"
+  : > "$receipt"
+  out=$(HOME="$T/skillhome" WS_OPENCODE_LINE=2 OC_SKILL_MODE=worked OC_SKILL_RACE=1 OC_SKILL_RECEIPT="$receipt" \
+    OC_WEB_RECEIPT="$parity_scratch/oc-skill-race-web.jsonl" parity_run valid "$pid")
+  { grep -qF 'ok    opencode skills: loaded: a throwaway project skill and 1 of 1 user skills (two-orchestrators)' <<< "$out" \
+    && [ "$(wc -l < "$receipt")" -ge 2 ] \
+    && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
+    && echo "doctor --parity skill probe: other skills before the probe's own are waited out ok" \
+    || { echo "doctor --parity skill probe race FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; \
+         cat "$receipt" 2>/dev/null; exit 1; }
+}
+# 2.4.5 lists a location's skills only once a session exists in that location (not the server's own directory). The
+# stand-in keeps the list empty until the probe creates that session, and its receipt shows the create.
+skill_session_check() {
+  local out pid="$T/oc-skill-session.pid" receipt="$T/oc-skill-session.jsonl" \
+    creates="$T/oc-skill-session-creates.jsonl"
+  : > "$receipt"; : > "$creates"
+  out=$(HOME="$T/skillhome" WS_OPENCODE_LINE=2 OC_SKILL_MODE=worked OC_SKILL_SESSION=1 \
+    OC_SKILL_RECEIPT="$receipt" OC_SKILL_SESSION_RECEIPT="$creates" \
+    OC_WEB_RECEIPT="$T/oc-skill-session-web.jsonl" parity_run valid "$pid")
+  { grep -qF 'ok    opencode skills: loaded: a throwaway project skill and 1 of 1 user skills (two-orchestrators)' <<< "$out" \
+    && [ "$(jq -s '[.[] | select(.title == "skill probe")] | length' "$creates")" = 1 ] \
+    && [ -n "$(jq -r 'select(.title == "skill probe") | .directory' "$creates")" ] \
+    && [ "$(wc -l < "$receipt")" = 1 ] \
+    && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
+    && echo "doctor --parity skill probe: a list held back until a session in the location is polled ok" \
+    || { echo "doctor --parity skill probe session FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; \
+         cat "$receipt" 2>/dev/null; cat "$creates" 2>/dev/null; exit 1; }
+}
+# A skill the server never lists ends at the wait budget with the list it saw, and the warning names no client
+# limitation.
+skill_absent_check() {
+  local out pid="$parity_scratch/oc-skill-absent.pid"
+  out=$(HOME="$T/skillhome" WS_OPENCODE_LINE=2 OC_VERSION=2.2.7 OC_SKILL_MODE=noproject \
+    OC_WEB_RECEIPT="$parity_scratch/oc-skill-absent-web.jsonl" parity_run valid "$pid")
+  { grep -qF 'warn  opencode skills: not loaded: the throwaway project skill cg-parity-probe is not listed (the server lists 1)' <<< "$out" \
+    && ! grep -qF 'client limitation' <<< "$out" \
+    && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
+    && echo "doctor --parity skill probe: an absent project skill reports without a client limitation ok" \
+    || { echo "doctor --parity skill probe absent FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; exit 1; }
+}
+# A builder exports OPENCODE_CONFIG_PROJECT_DISABLE=1; doctor's parity probes must still read the project's config.
+skill_disable_check() {
+  local out pid="$parity_scratch/oc-skill-disable.pid" envfile="$parity_scratch/oc-skill-disable-env.txt"
+  : > "$envfile"
+  out=$(OPENCODE_CONFIG_PROJECT_DISABLE=1 OC_SERVE_ENV="$envfile" HOME="$T/skillhome" WS_OPENCODE_LINE=2 \
+    OC_SKILL_MODE=worked OC_WEB_RECEIPT="$parity_scratch/oc-skill-disable-web.jsonl" parity_run valid "$pid")
+  { [ "$(cat "$envfile")" = "none" ] \
+    && ! kill -0 "$(cat "$pid")" 2>/dev/null; } \
+    && echo "doctor --parity skill probe: a builder's project-config disable does not reach the server ok" \
+    || { echo "doctor --parity skill probe disable FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; \
+         cat "$envfile" 2>/dev/null; exit 1; }
+}
+# The directory id is `cg-display-dir`; the frontmatter name is `cg-display-label`. The probe asks for the id and must
+# find the skill and print the display label, so a name-keyed match against the directory fails it.
+skill_display_check() {
+  local dir="$T/oc-skill-display-project" home="$T/oc-skill-display-home" \
+    pidfile="$T/oc-skill-display.pid" serverlog="$T/oc-skill-display-server.log" \
+    receipt="$T/oc-skill-display.jsonl" marker="skill-display-$$-$RANDOM" port="" url="" out=""
+  rm -rf "$dir" "$home"; mkdir -p "$dir/.opencode/skills/cg-display-dir" "$home"
+  printf -- '---\nname: cg-display-label\ndescription: display differs from folder\n---\n%s\n' "$marker" \
+    > "$dir/.opencode/skills/cg-display-dir/SKILL.md"
+  : > "$receipt"
+  HOME="$home" OC_SKILL_MODE=worked OC_SKILL_LATE=1 OC_SKILL_RECEIPT="$receipt" OC_PROBE_PID="$pidfile" \
+    python3 "$T/fake_oc_server.py" > "$serverlog" 2>&1 &
+  for _ in $(seq 100); do
+    url=$(sed -n 's|.*listening on \(http://[^ ]*\).*|\1|p' "$serverlog" 2>/dev/null | head -1)
+    [ -n "$url" ] && break
+    sleep 0.05
+  done
+  if [ -n "$url" ]; then
+    out=$(HOME="$home" python3 "$WS/scripts/opencode_run.py" skill-probe --line 2 --url "$url" --password probe \
+      --directory "$dir" --name cg-display-dir --marker "$marker" --user-skills "$home/.claude/skills" 2>&1) || true
+  fi
+  [ -z "$url" ] || kill "$(cat "$pidfile")" 2>/dev/null || true
+  [ -z "$url" ] || wait "$(cat "$pidfile")" 2>/dev/null || true
+  { [ -n "$url" ] \
+    && grep -qF 'loaded: a throwaway project skill cg-display-label and 0 of 0 user skills' <<< "$out" \
+    && grep -qF 'location%5Bdirectory%5D=' "$receipt" \
+    && [ "$(wc -l < "$receipt")" = 2 ]; } \
+    && echo "doctor --parity skill probe: a display name different from the directory matches by id ok" \
+    || { echo "doctor --parity skill probe display name FAILED:"; echo "$out"; cat "$receipt" 2>/dev/null; \
+         cat "$serverlog" 2>/dev/null; exit 1; }
+}
 skill_pids=(); skill_fail=0
 skill_check worked 'ok    opencode skills: loaded: a throwaway project skill and 1 of 1 user skills (two-orchestrators)' 'both load' & skill_pids+=("$!")
-skill_check noproject 'warn  opencode skills: not loaded: the throwaway project skill cg-parity-probe is not listed' 'the throwaway is missing' 'a user skill will not reach an OpenCode session' & skill_pids+=("$!")
+skill_check noproject 'warn  opencode skills: not loaded: the throwaway project skill cg-parity-probe is not listed' 'the throwaway is missing' "check the missing skill's SKILL.md frontmatter" & skill_pids+=("$!")
 skill_check nobody 'warn  opencode skills: not loaded: the throwaway project skill cg-parity-probe is listed without its body' 'the throwaway has no body' & skill_pids+=("$!")
-skill_check nouser 'warn  opencode skills: not loaded: 0 of 1 user skills listed, missing two-orchestrators' 'the user skill is missing' 'a user skill will not reach an OpenCode session' & skill_pids+=("$!")
+skill_check nouser 'warn  opencode skills: not loaded: 0 of 1 user skills listed, missing two-orchestrators' 'the user skill is missing' "check the missing skill's SKILL.md frontmatter" & skill_pids+=("$!")
 skill_check nolist 'warn  opencode skills: not available: the server has no skill list' 'no skill list on the server' 'update OpenCode' & skill_pids+=("$!")
 skill_check error 'warn  opencode skills: failed: GET /skill returned HTTP 500' 'a server error' 'scripts/opencode_run.py skill-probe' & skill_pids+=("$!")
 skill_empty_home & skill_pids+=("$!")
+skill_late_check & skill_pids+=("$!")
+skill_race_check & skill_pids+=("$!")
+skill_session_check & skill_pids+=("$!")
+skill_absent_check & skill_pids+=("$!")
+skill_disable_check & skill_pids+=("$!")
+skill_display_check & skill_pids+=("$!")
 for sp in "${skill_pids[@]}"; do wait "$sp" || skill_fail=1; done
 [ "$skill_fail" = 0 ] || exit 1
 [ "$(jq -s length "$T/oc-skill-worked.jsonl")" = 2 ] \
@@ -5936,13 +8588,13 @@ for sp in "${skill_pids[@]}"; do wait "$sp" || skill_fail=1; done
   || { echo "doctor --parity skill probe spent a prompt FAILED:"; cat "$T/oc-skill-worked.jsonl"; exit 1; }
 # A skill through the skill tool: the marker in the skill's body, a completed skill call, and a reply carrying the
 # marker. A marker with no call is the model guessing, and a call with no marker did not deliver the body.
-skill_call_check() { # <mode> <what to grep> <case name>
-  local out
-  out=$(HOME="$T/skillhome" OC_SKILL_CALL_MODE="$1" OC_SKILL_CALL_RECEIPT="$T/oc-skill-call-$1.jsonl" \
-    parity_run valid "$T/oc-skill-call-$1.pid")
+skill_call_check() { # <mode> <what to grep> <case name> [<label>] [<hint>] [<scratch dir>]
+  local label="${4:-$1}" dir="${6:-$T}" out
+  out=$(HOME="$T/skillhome" OC_SKILL_CALL_MODE="$1" OC_SKILL_CALL_RECEIPT="$dir/oc-skill-call-$label.jsonl" \
+    parity_run valid "$dir/oc-skill-call-$label.pid")
   { grep -qF "$2" <<< "$out" \
-    && { [ "$1" = worked ] || grep -A1 '^warn  opencode skill call' <<< "$out" | grep -qF 'cannot call a skill'; } \
-    && ! kill -0 "$(cat "$T/oc-skill-call-$1.pid")" 2>/dev/null; } \
+    && { [ "$1" = worked ] || grep -A1 '^warn  opencode skill call' <<< "$out" | grep -qF "${5:-the skill call or its reply failed}"; } \
+    && ! kill -0 "$(cat "$dir/oc-skill-call-$label.pid")" 2>/dev/null; } \
     && echo "doctor --parity skill call probe: $3 ok" \
     || { echo "doctor --parity skill call probe $3 FAILED:"; echo "$out" | sed -n '/parity/,/workspace/p'; exit 1; }
 }
@@ -5950,6 +8602,15 @@ sccok=true; scc_pids=()
 skill_call_check worked 'ok    opencode skill call: worked: called skill cg-parity-probe and replied with its marker' 'a marker reply with a skill call' & scc_pids+=("$!")
 skill_call_check guessed 'warn  opencode skill call: not available: the model made no skill call' 'a marker without a skill call' & scc_pids+=("$!")
 skill_call_check nomarker 'warn  opencode skill call: failed: the skill call completed but the reply did not hold the marker' 'a skill call without the marker' & scc_pids+=("$!")
+# 2.x takes the session's location from the create body; a session created only by the query runs in the server's
+# own directory, where the throwaway project's skill does not exist.
+WS_OPENCODE_LINE=2 skill_call_check worked 'ok    opencode skill call: worked: called skill cg-parity-probe and replied with its marker' \
+  'a 2.x session created in the project location' 2x-worked '' "$parity_scratch" & scc_pids+=("$!")
+# The call can fail with a reply naming the skill it could not load; the warning quotes that reply and names no
+# discovery limitation.
+WS_OPENCODE_LINE=2 OC_VERSION=2.2.7 skill_call_check loaderror \
+  "warn  opencode skill call: failed: the skill call did not complete: {'type': 'tool.execution', 'message': 'Unable to load skill cg-parity-probe'}" \
+  'a call that cannot load the project skill' 2x-loaderror '' "$parity_scratch" & scc_pids+=("$!")
 for scp in "${scc_pids[@]}"; do wait "$scp" || sccok=false; done
 $sccok || exit 1
 # A failing case in this group must fail the suite: the case's failure branch exits nonzero, so the wait that
@@ -5970,6 +8631,15 @@ jq -se 'length == 1 and .[0].model.providerID == "opencode-go" and .[0].model.mo
   and (.[0].prompt | test("Use the skill tool to load the skill cg-parity-probe"))' "$T/oc-skill-call-worked.jsonl" >/dev/null \
   && echo "doctor --parity skill call probe names the model, allows only the skill tool and asks for the skill ok" \
   || { echo "doctor --parity skill call probe session FAILED:"; cat "$T/oc-skill-call-worked.jsonl" 2>/dev/null; exit 1; }
+# The 2.x create takes the project from `location.directory`; only a session created there can load its skill.
+jq -se 'length == 1
+  and .[0].permission[0] == {action: "*", resource: "*", effect: "deny"}
+  and .[0].permission[1] == {action: "skill", resource: "*", effect: "allow"}
+  and (.[0].directory | endswith("/project"))' "$parity_scratch/oc-skill-call-2x-worked.jsonl" >/dev/null \
+  && echo "doctor --parity skill call probe on 2.x creates the session in the project location ok" \
+  || { echo "doctor --parity skill call probe 2.x session FAILED:"; cat "$parity_scratch/oc-skill-call-2x-worked.jsonl" 2>/dev/null; exit 1; }
+}
+par_start doctor-parity doctor_parity_cases
 # The in-flight block is printed past the blank line after its heading, up to the next section.
 mkdir -p "$WS/plans/$slug"; printf '# p\n\n**In flight right now**\n\n**NOW:** step two running\n\n**Before:** step one merged\n\n## Requirements\nnot this\n' > "$WS/plans/$slug/p.md"
 cs=$("$WS/scripts/cold-start.sh" "$slug"); grep -q 'step two running' <<< "$cs" && grep -q 'step one merged' <<< "$cs" && ! grep -q 'not this' <<< "$cs" && echo "in-flight block ok" || { echo "in-flight block FAILED"; exit 1; }
@@ -5980,6 +8650,9 @@ git -C "$W" add -A; git -C "$W" -c user.name=t -c user.email=t@t commit -qm "jun
 mkdir -p "$W/.ws-evidence"; printf 'time\tlabel\texit\tseconds\tcommand\n1\tbefore\t1\t1\tnpx jest test/a.test.ts\n2\tafter\t0\t1\tnpx jest test/a.test.ts test/b.test.ts\n' > "$W/.ws-evidence/runs.tsv"
 pc=$("$WS/scripts/precheck.sh" --project "$slug" demo 2>&1 || true)
 grep -q 'FLAG  rule 14' <<< "$pc" && grep -q 'FLAG  rule 11' <<< "$pc" && ! grep -q 'frag.svg' <<< "$pc" && grep -q 'FLAG  rule 17' <<< "$pc" && grep -q 'FLAG  rule 4' <<< "$pc" && ! grep -q 'renders/a.png' <<< "$pc" && ! grep -q 'last recorded run failed' <<< "$pc" && echo "precheck ok" || { echo "precheck FAILED:"; echo "$pc"; exit 1; }
+# precheck: a cite past a file's end and an identifier far from the cited range are flagged; a sound cite and one
+# within 2 lines are not. Its scratch is outside $T for the same reason as the claims cases' below; it runs in the
+# background group started above.
 # precheck: a branch that changes scripts/dispatch.sh and drops a code-execution spelling is flagged. The three
 # shapes are the citations in past fix-round task files: scripts/dispatch.sh:187 (a combined -?c shell word,
 # plans/crafting-guild/task-cg-grant-exact-fix-2.md), scripts/dispatch.sh:228 (interpreter bundles,
@@ -6012,14 +8685,10 @@ pc_nobase=$("$WS/scripts/precheck.sh" --project "$slug" --worktree "$W" nosuchbr
 [ "$x" = 1 ] && grep -q 'no merge base for agent/nosuchbranch' <<< "$pc_nobase" && echo "precheck refuses a branch with no merge base ok" || { echo "precheck no-merge-base FAILED:"; echo "$pc_nobase"; exit 1; }
 # test-quality: a good test passes, each defect class is flagged, a branch with no test change is one ok line,
 # a changed test command's own script is not production, a whole-suite failing run counts, and the review
-# prompt's section is a real guard. Its scratch is outside $T because the release cases commit everything under $T.
-test_quality_cases "$WS" "$TQ/case" || exit 1
-# claims: a comment and a docstring claim with file:line, a test claim skipped, no claim word and no added prose
-# give "none", and the review prompt carries the section. Its scratch is outside $T for the same reason.
-claims_cases "$WS" "$TQ/claims" || exit 1
+# prompt's section is a real guard. Its scratch is outside $T because the release cases commit everything under $T;
+# test-quality, claims and evidence-claims run in the background group started above.
 # evidence claims: a missing observed-evidence path and a failing-before log with no failure marker are flagged,
 # a backed claim prints none, and the review prompt carries the candidate block. Its scratch is outside $T too.
-evidence_claims_cases "$WS" "$TQ/evidence-claims" || exit 1
 # review: the reviewer's .local.md lessons reach its prompt after the shared file.
 printf -- '- shared reviewer marker\n' > "$L/reviewer.md"; printf -- '- local reviewer marker\n' > "$L/reviewer.local.md"
 out=$(WS_LESSONS_DIR="$L" "$WS/scripts/review.sh" --project "$slug" --print-prompt demo 2>&1 || true)
@@ -6117,6 +8786,60 @@ cmd_covered_case covered-by-default '`grep *`. Never `git add -A`.' 'git add' 'g
 cmd_covered_case covered-bare-find '`grep *`. Never `find`.' 'find' 'find *'
 cmd_covered_case covered-bare-git-add '`grep *`. Never `git add`.' 'git add' 'git add *'
 [ "$cmd_filter_fail" = 0 ] || exit 1
+# A command the task's prose tells the builder to run has no grant unless ## Commands names it. dispatch warns once,
+# naming at most five with `+N more`, and changes no grant, exit status or prompt. A command ## Commands or a base
+# grant already covers, and one the prohibition drops, are not named.
+body_warn_fail=0
+printf '# body command\n\nThen run `node .ws-evidence/scratch/x.mjs --version` and `git status`.\n\n## Commands\n`echo *`\n\n## Done when\nDone.\n' > "$T/cf.md"
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --print-prompt bw-ungranted "$T/cf.md" 2>&1) && bw_x=0 || bw_x=$?
+g="$WS/runs/$slug/bw-ungranted.grants"
+prompt=$(sed -n '/^--- prompt ---$/,$p' <<< "$out")
+warnline=$(grep 'the task body runs commands' <<< "$out" || true)
+bwok=1
+[ "$bw_x" = 0 ] || bwok=0
+grep -qF 'the task body runs commands its ## Commands does not grant: node .ws-evidence/scratch/x.mjs --version — add each to ## Commands' <<< "$warnline" || bwok=0
+grep -qF 'git status' <<< "$warnline" && bwok=0
+grep -qF 'the task body runs commands' <<< "$prompt" && bwok=0
+grep -q '^node .ws-evidence' "$g" && bwok=0
+grep -qxF 'echo*' "$g" || bwok=0
+[ "$bwok" = 1 ] && echo "body warning: an ungranted prose command is named ok" \
+  || { echo "body warning FAILED: ungranted prose command (exit $bw_x)"; echo "--- grants"; cat "$g" 2>/dev/null; echo "--- out"; echo "$out"; body_warn_fail=1; }
+printf '# body command granted\n\nThen run `node .ws-evidence/scratch/x.mjs --version`.\n\n## Commands\n`node .ws-evidence/scratch/x.mjs --version`\n\n## Done when\nDone.\n' > "$T/cf.md"
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run bw-granted "$T/cf.md" 2>&1) && bw_x=0 || bw_x=$?
+g="$WS/runs/$slug/bw-granted.grants"
+bwok=1
+[ "$bw_x" = 0 ] || bwok=0
+grep -qxF 'node .ws-evidence/scratch/x.mjs --version*' "$g" || bwok=0
+! grep -qF 'the task body runs commands' <<< "$out" || bwok=0
+[ "$bwok" = 1 ] && echo "body warning: a prose command ## Commands grants is not named ok" \
+  || { echo "body warning FAILED: granted prose command (exit $bw_x)"; echo "--- grants"; cat "$g" 2>/dev/null; echo "--- out"; echo "$out"; body_warn_fail=1; }
+printf '# body forbidden\n\nNever run `rm -rf` here, and never run `curl` here.\n\n## Commands\n`echo *`\n\n## Done when\nDone.\n' > "$T/cf.md"
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run bw-forbidden "$T/cf.md" 2>&1) && bw_x=0 || bw_x=$?
+g="$WS/runs/$slug/bw-forbidden.grants"
+bwok=1
+[ "$bw_x" = 0 ] || bwok=0
+! grep -qF 'the task body runs commands' <<< "$out" || bwok=0
+grep -qxF 'curl*' "$g" && bwok=0
+[ "$bwok" = 1 ] && echo "body warning: a command the prose forbids is not named ok" \
+  || { echo "body warning FAILED: forbidden prose command (exit $bw_x)"; echo "--- grants"; cat "$g" 2>/dev/null; echo "--- out"; echo "$out"; body_warn_fail=1; }
+printf '# body covered\n\nThen run `git status`.\n\n## Commands\n`echo *`\n\n## Done when\nDone.\n' > "$T/cf.md"
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run bw-covered "$T/cf.md" 2>&1) && bw_x=0 || bw_x=$?
+bwok=1
+[ "$bw_x" = 0 ] || bwok=0
+! grep -qF 'the task body runs commands' <<< "$out" || bwok=0
+[ "$bwok" = 1 ] && echo "body warning: a prose command a base grant covers is not named ok" \
+  || { echo "body warning FAILED: covered prose command (exit $bw_x)"; echo "$out"; body_warn_fail=1; }
+printf '# body many\n\nRun `node a.js`, `node b.js`, `python3 c.py`, `curl d`, `wget e`, `make f`.\n\n## Commands\n`echo *`\n\n## Done when\nDone.\n' > "$T/cf.md"
+out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run bw-many "$T/cf.md" 2>&1) && bw_x=0 || bw_x=$?
+warnline=$(grep 'the task body runs commands' <<< "$out" || true)
+bwok=1
+[ "$bw_x" = 0 ] || bwok=0
+for c in 'node a.js' 'node b.js' 'python3 c.py' 'curl d' 'wget e'; do grep -qF "$c" <<< "$warnline" || bwok=0; done
+grep -qF 'make f' <<< "$warnline" && bwok=0
+grep -qF '(+1 more)' <<< "$warnline" || bwok=0
+[ "$bwok" = 1 ] && echo "body warning: names five and counts the rest ok" \
+  || { echo "body warning FAILED: names at most five (exit $bw_x)"; echo "--- out"; echo "$out"; body_warn_fail=1; }
+[ "$body_warn_fail" = 0 ] || exit 1
 # Every ## Commands entry that grants nothing and that no existing grant runs gets one line in dispatch's output and
 # the same lines in a `# Commands refused` block just above the task, each naming the shape that would run instead: a
 # task naming a command nobody can run looks complete and loses a turn to the silent denial.
@@ -6196,6 +8919,67 @@ if [ "$geok" = 1 ]; then
 else
   echo "git entries FAILED:"; echo "--- grants"; cat "$g" 2>/dev/null; echo "--- out"; echo "$out"; exit 1
 fi
+# A ## Commands entry that grants nothing refuses the dispatch: a dry run exits 3 after the same table, and a real
+# dispatch exits 3 before it makes a worktree, branch or run record. --allow-refused records a deliberate exception.
+rfdir=$(mktemp -d)
+printf '# refused task\n\n## Commands\n`node *`, `bash *`\n\n## Done when\nDone.\n' > "$rfdir/rf-stop.md"
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run rf-stop "$rfdir/rf-stop.md" 2>&1) && rf_rc=0 || rf_rc=$?
+rfok=1
+[ "$rf_rc" = 3 ] || rfok=0
+grep -qF 'not granted: `node *`:' <<< "$rf_out" || rfok=0
+grep -qF 'not granted: `bash *`:' <<< "$rf_out" || rfok=0
+grep -qF 'ws: refused: 2 of 2 commands in ## Commands grant nothing; grant each in EXTRA_TOOLS, name a runnable form, or pass --allow-refused "<reason>"' <<< "$rf_out" || rfok=0
+[ "$rfok" = 1 ] && echo "a refused --dry-run exits 3 and names every entry ok" || { echo "refused --dry-run FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+printf '# runnable task\n\n## Commands\n`node .ws-evidence/scratch/*.mjs *`, `bash scripts/x.sh *`\n\n## Done when\nDone.\n' > "$rfdir/rf-run.md"
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run rf-run "$rfdir/rf-run.md" 2>&1) && rf_rc=0 || rf_rc=$?
+rfok=1
+[ "$rf_rc" = 0 ] || rfok=0
+! grep -qF 'ws: refused:' <<< "$rf_out" || rfok=0
+grep -qF 'grants from ## Commands:' <<< "$rf_out" && grep -qF '(2 entries, 0 refused)' <<< "$rf_out" || rfok=0
+[ "$rfok" = 1 ] && echo "a runnable --dry-run exits 0 and counts the entries ok" || { echo "runnable --dry-run FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+printf '# allowed task\n\n## Commands\n`node *`\n\n## Done when\nDone.\n' > "$rfdir/rf-allow.md"
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run --allow-refused "probe" rf-allow "$rfdir/rf-allow.md" 2>&1) && rf_rc=0 || rf_rc=$?
+[ "$rf_rc" = 0 ] && grep -qF 'ws: allowed refused commands: probe: node *' <<< "$rf_out" \
+  && echo "--allow-refused starts a dry run and records the reason and entry ok" \
+  || { echo "--allow-refused dry run FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+# --agent claude keeps a regression from starting a builder here: this install runs no Claude builder, so a
+# dispatch the refusal should have stopped exits at once instead. The assertions below still see any worktree or
+# branch it makes.
+rf_before=$(git -C "$T" worktree list)
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --agent claude rf-real "$rfdir/rf-stop.md" 2>&1) && rf_rc=0 || rf_rc=$?
+rf_after=$(git -C "$T" worktree list)
+[ "$rf_rc" = 3 ] && [ "$rf_before" = "$rf_after" ] && ! git -C "$T" show-ref --quiet refs/heads/agent/rf-real \
+  && echo "a refused real dispatch exits 3 and leaves no worktree or branch ok" \
+  || { echo "refused real dispatch FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run --allow-refused "" rf-empty "$rfdir/rf-stop.md" 2>&1) && rf_rc=0 || rf_rc=$?
+[ "$rf_rc" -ne 0 ] && grep -qF -- '--allow-refused needs a reason' <<< "$rf_out" \
+  && echo "an empty --allow-refused reason is refused ok" \
+  || { echo "empty --allow-refused FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+# A command the task itself forbids in ## Commands grants nothing either, but it is not a gap to fill: the warning
+# keeps its remove-or-move guidance and the dispatch goes ahead. Only an entry no grant runs and the task does not
+# forbid may stop the run.
+printf '# forbidden command\n\n## Commands\n`echo *`, Do not run `shellcheck *` on scripts/selftest.sh.\n\n## Done when\nDone.\n' > "$rfdir/rf-forbidden.md"
+rf_out=$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run rf-forbidden "$rfdir/rf-forbidden.md" 2>&1) && rf_rc=0 || rf_rc=$?
+rfok=1
+[ "$rf_rc" = 0 ] || rfok=0
+grep -qF 'not granted: `shellcheck *`: the task itself forbids it in ## Commands' <<< "$rf_out" || rfok=0
+grep -qF 'remove it or move it to `## Leave alone`' <<< "$rf_out" || rfok=0
+! grep -qF 'ws: refused:' <<< "$rf_out" || rfok=0
+! grep -qF 'grant each in EXTRA_TOOLS' <<< "$rf_out" || rfok=0
+[ "$rfok" = 1 ] && echo "a forbidden, ungranted entry warns a dry run and does not refuse it ok" \
+  || { echo "forbidden entry dry run FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+rf_out=$(WS_CLAUDE_DAY_CAP= PATH="$T/ccbin:$PATH" CC_LOG="$T/ccdispatch" "$WS/scripts/dispatch.sh" --project "$slug" --agent claude rf-forbidden "$rfdir/rf-forbidden.md" 2>&1) && rf_rc=0 || rf_rc=$?
+rfok=1
+[ "$rf_rc" = 0 ] || rfok=0
+grep -qF 'not granted: `shellcheck *`:' <<< "$rf_out" || rfok=0
+grep -qF 'dispatched rf-forbidden' <<< "$rf_out" || rfok=0
+[ "$rfok" = 1 ] && echo "a forbidden, ungranted entry dispatches for real ok" \
+  || { echo "forbidden entry real dispatch FAILED (exit $rf_rc):"; echo "$rf_out"; exit 1; }
+"$WS/bin/ws" --project "$slug" wait rf-forbidden >/dev/null 2>&1 || true
+git -C "$T" worktree remove --force "$T/.worktrees/rf-forbidden" 2>/dev/null || true
+git -C "$T" branch -q -D agent/rf-forbidden 2>/dev/null || true
+rm -f "$WS/runs/$slug"/rf-forbidden.*
+rm -rf "$rfdir"
 grep -q "/bin/ws-run" <<< "$("$WS/scripts/dispatch.sh" --project "$slug" --dry-run demo "$T/task.md" 2>&1)" && [ -s "$WS/runs/$slug/demo.grants" ] && ! grep -q ws-run "$WS/runs/$slug/demo.grants" && echo "ws-run grant ok"
 # dispatch: every builder may run git check-ignore; git -C is not granted by default (a prefix rule cannot keep its
 # path inside the worktree), and the lessons say what to use instead, and how to save a file from git.
@@ -6270,6 +9054,9 @@ PY
 printf '# done step\nDone.\n' > "$T/done.md"; printf 'done-step %s\n' "$T/done.md" > "$T/q.queue"
 out=$(timeout 60 "$WS/bin/ws" --project "$slug" chain "$T/q.queue" 2>&1 || true)
 grep -q 'done-step: already merged, skipping' "$WS/runs/$slug/chain.log" && grep -q '^status: done' <<< "$out" && echo "chain skips merged steps ok" || { echo "chain FAILED:"; echo "$out"; exit 1; }
+# chain: a merge landed through the step's fix branch marks the step merged, an unrelated suffix does not, and a
+# merge older than the task file still dispatches.
+chain_fix_merge_cases "$WS" || exit 1
 # chain: a step dispatched with --plain ends "DONE (plain)", which is a finished run, not the "did not finish" stop a
 # full-contract result's "done:" line names. The chain goes on to the step's gate.
 CW0="$T/.worktrees/chainplain"; git -C "$T" worktree add -q -b agent/chainplain "$CW0" main
@@ -6378,6 +9165,7 @@ case " $* " in
 case " $* " in
   *" stream-json "*)
     printf '%s\n' "$@" > "$STUB_LOG/build-$(date +%s%N).args"
+    printf '%s\n' "${WS_PROJECT:-}" >> "$STUB_LOG/projects"
     # A full-contract run whose reply carries no structured output: the result check fails it, and the bench still
     # scores it against the task's done-when.
     if [ -f "$STUB_LOG/../no-structured" ]; then rm -f "$STUB_LOG/../no-structured"
@@ -6433,6 +9221,15 @@ cat > "$RB/bx.20260101T000000Z.jsonl" <<'JSONL'
 {"type":"result","num_turns":3,"total_cost_usd":0.5,"duration_ms":150000,"usage":{"output_tokens":55,"cache_read_input_tokens":5799},"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"rm x"}}]}
 JSONL
 printf '# a cut-off line follows\n{"type":"assist\n' >> "$RB/bx.20260101T000000Z.jsonl"
+# A step whose queue was archived still reaches the corpus with its timeout and allows; the live queue written below
+# names the same step, and the case after this one shows that the live flags win.
+mkdir -p "$WS/plans/$slug2/archive"
+printf 'bx plans/elsewhere.md gate --timeout 30m --allow "Bash(make *)" --allow "Bash(npm test)"\n' > "$WS/plans/$slug2/archive/steps.queue"
+out=$(wsb --project "$slug2" bench add bx) && x=0 || x=1
+row=$(awk -F'\t' '$1=="bx"' "$WS/plans/$slug2/bench/corpus.tsv" 2>/dev/null || true)
+[ "$x" = 0 ] && [ "$(cut -f8 <<< "$row")" = '--timeout 30m --allow Bash\(make\ \*\) --allow Bash\(npm\ test\)' ] \
+  && echo "bench add reads an archived queue ok" || bfail "bench add archived queue" "$out
+row: $row"
 printf 'bx plans/elsewhere.md gate --allow "Bash(make *)"\n' > "$WS/plans/$slug2/steps.queue"
 out=$(wsb --project "$slug2" bench add bx) && x=0 || x=1
 row=$(awk -F'\t' '$1=="bx"' "$WS/plans/$slug2/bench/corpus.tsv" 2>/dev/null || true)
@@ -6441,9 +9238,11 @@ row=$(awk -F'\t' '$1=="bx"' "$WS/plans/$slug2/bench/corpus.tsv" 2>/dev/null || t
 row: $row"
 m=$(python3 "$WS/scripts/bench.py" metrics "$RB/bx.20260101T000000Z.jsonl" 2>&1 || true)
 [ "$m" = "turns=3 peak_context=3000 mean_context=2000 output_tokens=55 cache_reads=5799 cost=0.5 minutes=2.5 denied=1" ] && echo "bench metrics ok" || bfail "bench metrics" "$m"
-# An OpenCode log's context, hand-counted from its two step_finish events: input plus cache, 11683 then 11772.
+# An OpenCode log's context, hand-counted from its two step_finish events: input plus cache, 11683 then 11772. Its
+# two step costs (0.001534026 and 0.000057144) are a stored cost the bench line prints, as the report does.
 m=$(python3 "$WS/scripts/bench.py" metrics "$WS/scripts/fixtures/opencode-sample.jsonl" 2>&1 || true)
-[ "$m" = "turns=2 peak_context=11772 mean_context=11728 output_tokens=45 cache_reads=13440 cost= minutes= denied=" ] && echo "bench metrics on an opencode log ok" || bfail "bench opencode metrics" "$m"
+[ "$m" = "turns=2 peak_context=11772 mean_context=11728 output_tokens=45 cache_reads=13440 cost=0.0016 minutes=? (unmeasured: no duration) denied=? (unmeasured: no result event)" ] && echo "bench metrics on an opencode log ok" || bfail "bench opencode metrics" "$m"
+bench_measure_cases "$WS" || bfail "bench measure cases" "see the lines above"
 # dispatch --base branches from that commit and drops the merge-main grant; --instructions replaces the sheet and lessons.
 A="$T/arm-beta"; mkdir -p "$A/agents" "$A/lessons"; printf '# beta sheet marker\n' > "$A/agents/builder.md"; printf -- '- beta lesson marker\n' > "$A/lessons/builder.md"
 printf '# t\nDo it.\n' > "$T/bt.md"
@@ -6539,17 +9338,17 @@ grep -q 'quality drop: lean' <<< "$out" && grep -q 'n is small' <<< "$out" && ec
 fx "$(printf 'pass\t2\t2\tmerge\t0\t8\t900\t400\t9\t90\t0.8\t4\t0')" > "$RA/runs.tsv"
 out=$(wsb bench report "$slug" || true)
 ! grep -qi 'quality drop' <<< "$out" && grep -q 'lean' <<< "$out" && echo "bench report equal arms ok" || bfail "bench report equal arms" "$out"
-# Rows with no telemetry print n/a, not a zero. Confirmed comes from check-result's lines kept beside the bench: an item
+# Rows with no telemetry print ? with the reason, not a zero. Confirmed comes from check-result's lines kept beside the bench: an item
 # whose evidence is missing is claimed only, an inferred one counts apart, and a run with no result.txt is n/a.
 fx "$(printf 'pass\t2\t2\tmerge\t0\t0\t0\t0\t9\t90\t0.8\t4\t0')" > "$RA/runs.tsv"
 printf 'ok    done-when met (observed): one\nFAIL  done-when met (observed): two: evidence a.log is not in the worktree\n' > "$WS/runs/$slug/lt11.result.txt"
 printf 'note  done-when met (inferred): one: inferred, not run (r)\nnote  done-when met (inferred): two: inferred, not run (r)\n' > "$WS/runs/$slug/lt12.result.txt"
 out=$(wsb bench report "$slug" || true)
-grep -qE '^  turns +10\.0 +n/a$' <<< "$out" && grep -qE '^  peak context +1000 +n/a$' <<< "$out" && grep -qE '^  mean context +500 +n/a$' <<< "$out" \
+grep -qE '^  turns +10\.0 +\?$' <<< "$out" && grep -qE '^  peak context +1000 +\?$' <<< "$out" && grep -qE '^  mean context +500 +\?$' <<< "$out" \
   && grep -qE '^  output tokens +10\.0 +9\.0$' <<< "$out" \
   && grep -qE '^  done-when claimed +100% +100%$' <<< "$out" && grep -qE '^  done-when confirmed +n/a +25%$' <<< "$out" && grep -qE '^  done-when inferred +n/a +50%$' <<< "$out" \
-  && grep -q '^    lean (default default): tests 2/2  done-when claimed 4/4 confirmed 1/4 inferred 2  merge 2/2 .* turns n/a  peak context n/a ' <<< "$out" \
-  && echo "bench report prints n/a for missing telemetry and confirmed done-when ok" || bfail "bench report n/a and confirmed" "$out"
+  && grep -q '^    lean (default default): tests 2/2  done-when claimed 4/4 confirmed 1/4 inferred 2  merge 2/2 .* turns ?  peak context ? ' <<< "$out" \
+  && echo "bench report prints ? for missing telemetry and confirmed done-when ok" || bfail "bench report ? and confirmed" "$out"
 out=$(wsb bench report --runs "$WS/runs" "$slug" || true); out2=$(wsb bench report --runs "$WS/runs" --baseline recorded "$slug" || true)
 grep -qE '^  done-when confirmed +n/a +25%$' <<< "$out" && grep -q 'use one of them' <<< "$out2" && echo "bench report --runs reads a named runs directory ok" || bfail "bench report --runs" "$out
 $out2"
@@ -6570,12 +9369,18 @@ x=0; out=$(benchrun --trials 1 --arm "sample=HEAD,agent=opencode,model=$alm,temp
 [ "$x" = 1 ] && grep -q 'temp= takes a value from 0 to 2' <<< "$out" && echo "bench refuses a bad sampling value ok" || bfail "bench bad sampling" "$out"
 mkdir -p "$T/locks/runs/$slug"; ( flock 9; touch "$T/locked"; sleep 1 ) 9>"$T/locks/runs/$slug/merge.lock" & lk=$!
 for _ in $(seq 100); do [ -f "$T/locked" ] && break; sleep 0.1; done
+: > "$T/stub-log/projects"
 out=$(benchrun --trials 1 --arm armalpha=HEAD --arm "armbeta=$A" bx) && x=0 || x=1; wait "$lk" || true
 grep -qF "waiting for a merge to finish ($T/locks/runs/$slug/merge.lock is held)" <<< "$out" && echo "bench waits on another project's merge ok" || bfail "bench merge wait" "$out"
 rt="$WS/runs/$slug2/bench/runs.tsv"
 [ "$x" = 0 ] && [ "$(awk -F'\t' 'NR>1 && $6=="done" && $7=="pass" && $8==2 && $9==2 && $10=="merge" && $11==0 && $12==1 && $13==100 && $17==0.25' "$rt" 2>/dev/null | wc -l)" = 2 ] \
   && echo "bench run records both arms ok" || bfail "bench run records" "$out
 $(cat "$rt" 2>/dev/null)"
+# A builder starts pinned to the project it was dispatched for, so the sheet's precheck resolves that project even when
+# the shell that started the bench is pinned to another one.
+[ -s "$T/stub-log/projects" ] && [ "$(sort -u "$T/stub-log/projects")" = "$slug2" ] \
+  && echo "a dispatched builder sees its own project pinned ok" \
+  || bfail "builder project pin" "$(cat "$T/stub-log/projects" 2>/dev/null)"
 # A Claude run records the CLI version it used: the dispatch record carries it and the result repeats it.
 [ "$(grep -l '^claude_version=2.1.999$' "$WS/runs/$slug2"/bench-*.task.txt 2>/dev/null | wc -l)" = 2 ] \
   && grep -q 'claude=2.1.999' "$WS/runs/$slug2"/bench-*.result.txt \
@@ -6737,6 +9542,83 @@ x=0; out=$(benchrun --trials 1 --arm armalpha=HEAD --arm "armbeta=$A" bx) || x=$
 [ "$x" = 0 ] && grep -q 'removed 1 stale arm copy left by a killed run' <<< "$out" \
   && [ ! -e "$WS/runs/$slug2/bench/arms/gone.tmp.$deadpid" ] \
   && echo "a dead run's half-made arm copy is pruned and counted ok" || bfail "bench prune stale arm copy" "$out"
+# The corpus holds each task as first dispatched, so a task whose ## Commands named a command no grant runs (the
+# bike-weather corpus has one) must still replay: start_run passes dispatch --allow-refused, and the arm starts
+# instead of stopping at the refusal. Before that, this case fails with exit 3 from the replay.
+printf '# ungranted corpus task\n\n## Commands\n`bash *`\n\n## Done when\n- one\n' > "$WS/plans/$slug2/bench/bx-ungranted.md"
+python3 "$WS/scripts/bench.py" corpus-add "$WS/plans/$slug2/bench/corpus.tsv" bx-ungranted "$base2" 7 full '' '' \
+  || bfail "bench ungranted corpus setup" "corpus-add failed"
+out=$(benchrun --trials 1 --arm "ungrantedarm=$A" bx-ungranted) && x=0 || x=1
+urow=$(awk -F'\t' '$3=="ungrantedarm"' "$rt" 2>/dev/null | tail -1); uname=$(cut -f1 <<< "$urow")
+[ "$x" = 0 ] && [ "$(cut -f6 <<< "$urow")" = done ] && [ "$(cut -f7 <<< "$urow")" = pass ] \
+  && grep -qF 'allowed refused commands: a replay of the task as first dispatched: bash *' "$WS/runs/$slug2/bench/logs/$uname.log" \
+  && echo "bench replays a corpus task with an ungranted entry ok" || bfail "bench ungranted corpus replay" "$out
+$(cat "$rt" 2>/dev/null)"
+# A research run has no merged tests, so bench score reads the run's own evidence: the audit manifest (a URL and a
+# quoted sentence per claim), the sources index, a workbook dump with a formula per row, its events and a review-doc
+# record. A run with no manifest prints n/a with the reason, not 0/0, and the report keeps an old row's research
+# columns empty beside a scored one while every earlier column keeps its place.
+mkdir -p "$RA/evidence/r-score"
+printf '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":1000,"cache_read_input_tokens":2000,"output_tokens":5}}}\n' > "$WS/runs/$slug/r-score.jsonl"
+printf '{"type":"result","num_turns":3,"total_cost_usd":0.5,"duration_ms":150000,"usage":{"output_tokens":55,"cache_read_input_tokens":4000},"permission_denials":[]}\n' >> "$WS/runs/$slug/r-score.jsonl"
+printf 'id\tclaim\tvalue\tsource_ids\tquote\tdenominator\nc1\t60%% of the 100 sampled actors hold a degree\t60%%\ts1\t60%% of the 100 sampled actors hold a degree\t100 sampled actors\nc2\t60%% have no degree\t60%%\ts2\t\t\n' > "$RA/evidence/r-score/claims.tsv"
+printf 'id\turl\tfetched_at\tsha256\ttitle\tevidence\ns1\thttps://example.org/actors\t2026-11-24T00:00:00Z\tabc\tActors\tdegrees\ns2\thttps://example.org/no-degree\t2026-11-24T00:00:00Z\tdef\tNo degree\tdegrees\n' > "$RA/evidence/r-score/sources.tsv"
+printf '## Sheet: Rows\nGroup\tCount\tDeclared\tRate\tFormula\nActors\t100\t40\t0.4\tRate=Declared/Count\nDirectors\t80\t20\t0.5\tRate=Declared/Count\n' > "$RA/evidence/r-score/workbook.tsv"
+printf '{"verdict":"fix-first","blocking":[{"file":"r.md","line":3,"rule":2,"why":"rate"}]}\n' > "$RA/evidence/r-score/review-doc.json"
+printf 'run\ttask\tarm\ttrial\tbase\tstate\ttests\tdw_met\tdw_total\tverdict\tblocking\tturns\tpeak_context\tmean_context\toutput_tokens\tcache_reads\tcost\tminutes\tdenied\n' > "$RA/runs.tsv"
+printf 'r-old\tt1\told\t1\tb\tdone\tpass\t2\t2\tmerge\t0\t10\t1000\t500\t10\t100\t1.0\t5\t0\n' >> "$RA/runs.tsv"
+printf 'r-score\tt1\tresearch\t1\tb\tdone\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' >> "$RA/runs.tsv"
+printf 'r-none\tt1\tnone\t1\tb\tdone\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' >> "$RA/runs.tsv"
+x=0; out=$(wsb bench score "$slug" r-score 2>&1) || x=$?
+[ "$x" = 0 ] && grep -q 'sourced=1/2' <<< "$out" && grep -q 'denominators=1/2' <<< "$out" \
+  && grep -q 'arithmetic=1/2' <<< "$out" && grep -q 'Rows!D3: stored 0.5 computed 0.25' <<< "$out" \
+  && grep -q 'review=fix-first' <<< "$out" \
+  && [ "$(awk -F'\t' '$1=="r-score"{print $21"|"$22"|"$23"|"$24"|"$25"|"$26"|"$27"|"$28}' "$RA/runs.tsv")" = "1|2|1|2|1|2|Rows!D3: stored 0.5 computed 0.25|fix-first" ] \
+  && echo "bench score reads a research run's manifest and workbook ok" || bfail "bench score research" "$out
+$(cat "$RA/runs.tsv")"
+printf '# Audit manifest\n\n| Claim | Value | Source ids | Quote | Denominator |\n| --- | --- | --- | --- | --- |\n| 60%% of the 100 sampled actors hold a degree | 60%% | s1 | 60%% of the 100 sampled actors hold a degree | 100 sampled actors |\n| 60%% have no degree | 60%% | s2 | | |\n' > "$RA/evidence/r-score/claims.md"
+x=0; out=$(wsb bench score "$slug" r-score --manifest "$RA/evidence/r-score/claims.md" 2>&1) || x=$?
+[ "$x" = 0 ] && grep -q 'sourced=1/2' <<< "$out" && grep -q 'denominators=1/2' <<< "$out" \
+  && echo "bench score reads a Markdown audit manifest ok" || bfail "bench score markdown manifest" "$out"
+# A manifest whose only provenance is source ids has no score without the index that resolves them: every claim
+# would read unsourced for lack of a file, so the share reads n/a with that reason and the columns stay empty.
+mkdir -p "$RA/evidence/r-noid"
+printf 'id\tclaim\tvalue\tquote\tsource_ids\tdenominator\nc1\t60%% of the 100 sampled actors hold a degree\t60%%\t60%% of the 100 sampled actors hold a degree\ts1\t100 sampled actors\n' > "$RA/evidence/r-noid/claims.tsv"
+printf 'r-noid\tt1\tnoid\t1\tb\tdone\t\t\t\t\t\t\t\t\t\t\t\t\t\t\n' >> "$RA/runs.tsv"
+x=0; out=$(wsb bench score "$slug" r-noid 2>&1) || x=$?
+[ "$x" = 0 ] && grep -q 'sourced=n/a' <<< "$out" && grep -q 'cites source ids but no source index' <<< "$out" \
+  && [ "$(awk -F'\t' '$1=="r-noid"{print $21$22$23$24}' "$RA/runs.tsv")" = "" ] \
+  && echo "bench score prints n/a when a manifest cites source ids with no source index ok" || bfail "bench score no source index" "$out
+$(cat "$RA/runs.tsv")"
+x=0; out=$(wsb bench score "$slug" r-none 2>&1) || x=$?
+[ "$x" = 0 ] && grep -q 'sourced=n/a' <<< "$out" && grep -q 'no manifest on record' <<< "$out" \
+  && grep -q 'arithmetic=n/a' <<< "$out" && grep -q 'review=n/a' <<< "$out" \
+  && [ "$(awk -F'\t' '$1=="r-none"{print $21$22$23$24$25$26}' "$RA/runs.tsv")" = "" ] \
+  && grep -q 'no manifest on record' <<< "$(awk -F'\t' '$1=="r-none"{print $29}' "$RA/runs.tsv")" \
+  && echo "bench score prints n/a with its reason for a run with no manifest ok" || bfail "bench score n/a" "$out
+$(cat "$RA/runs.tsv")"
+out=$(wsb bench report "$slug" 2>&1) || true
+grep -qE '^  research score +- req' <<< "$out" && grep -q 'src 1/2' <<< "$out" && grep -q 'den 1/2' <<< "$out" \
+  && grep -q 'arith 1/2' <<< "$out" && grep -q 'rev fix-first 1' <<< "$out" \
+  && grep -q 'src n/a (no manifest on record)' <<< "$out" && grep -q 'Rows!D3' <<< "$out" \
+  && [ "$(head -1 "$RA/runs.tsv" | cut -f1-20)" = "$(printf 'run\ttask\tarm\ttrial\tbase\tstate\ttests\tdw_met\tdw_total\tverdict\tblocking\tturns\tpeak_context\tmean_context\toutput_tokens\tcache_reads\tcost\tminutes\tdenied\tteeth')" ] \
+  && echo "bench report shows an old row empty and a scored row's research numbers ok" || bfail "bench report research" "$out"
+# A source index that is on record but unreadable would silently turn every source-id-only claim unsourced if it
+# read as an empty map. It reads n/a with the reason instead, and the share columns stay empty rather than 0.
+printf 'id,url\n' > "$RA/evidence/r-score/bad-sources.tsv"
+x=0; out=$(wsb bench score "$slug" r-score --sources "$RA/evidence/r-score/bad-sources.tsv" 2>&1) || x=$?
+[ "$x" = 0 ] && grep -q 'sourced=n/a' <<< "$out" && grep -q 'no readable source index' <<< "$out" \
+  && [ "$(awk -F'\t' '$1=="r-score"{print $21$22$23$24}' "$RA/runs.tsv")" = "" ] \
+  && echo "bench score reports an unreadable source index instead of unsourced claims ok" || bfail "bench score bad sources" "$out
+$(cat "$RA/runs.tsv")"
+# The summary's scoring citation names the run's claim and source tables, the only files that remain after the
+# draft was withdrawn: every reports/ path on those lines exists in the checkout.
+cited=$(sed -n '89,90p' "$WS/reports/research-harness-summary-2026-11-24.md" | grep -oE 'reports/[A-Za-z0-9._/-]+')
+missing=""
+for p in $cited; do [ -e "$WS/$p" ] || missing+=" $p"; done
+[ -n "$cited" ] && [ -z "$missing" ] \
+  && echo "the research summary's scoring citation names paths that exist ok" \
+  || bfail "research summary citation" "missing:${missing:- no reports/ path on line 89}"
 [ "$bf" = 0 ] || exit 1
 # What the checks above made inside $T stays out of its commits below: a nested repo is added as a gitlink that stays
 # dirty, and the stand-in's saved prompts hold home paths the release audit refuses.
@@ -6856,6 +9738,9 @@ arm-plain/lessons/builder.local.md
 arm-plain/lessons/builder.md
 arm-plain/lessons/opencode-1.md
 arm-plain/lessons/opencode-2.md
+arm-precheck/agents/builder.md
+arm-precheck/lessons/builder.local.md
+arm-precheck/lessons/builder.md
 b.txt
 bench-hold.out
 bt.md
@@ -6947,9 +9832,16 @@ oc-skill-call-nomarker.jsonl
 oc-skill-call-nomarker.pid
 oc-skill-call-worked.jsonl
 oc-skill-call-worked.pid
+oc-skill-display-project/.opencode/skills/cg-display-dir/SKILL.md
+oc-skill-display-server.log
+oc-skill-display.jsonl
+oc-skill-display.pid
 oc-skill-emptyhome.pid
 oc-skill-error.jsonl
 oc-skill-error.pid
+oc-skill-late-web.jsonl
+oc-skill-late.jsonl
+oc-skill-late.pid
 oc-skill-nobody.jsonl
 oc-skill-nobody.pid
 oc-skill-nolist.jsonl
@@ -6958,6 +9850,10 @@ oc-skill-noproject.jsonl
 oc-skill-noproject.pid
 oc-skill-nouser.jsonl
 oc-skill-nouser.pid
+oc-skill-session-creates.jsonl
+oc-skill-session-web.jsonl
+oc-skill-session.jsonl
+oc-skill-session.pid
 oc-skill-worked.jsonl
 oc-skill-worked.pid
 oc-web-absent.jsonl
@@ -7276,7 +10172,7 @@ of=0; ofail() { echo "$1 FAILED:"; printf '%s\n' "${2:-}" | sed -n 1,25p; of=1; 
 # retried every 0.1s for up to 10s before the process counts as surviving.
 stopped() {
   local pid=$1 deadline stat
-  deadline=$(( $(date +%s%N) / 1000000 + 10000 ))
+  deadline=$(( $(date +%s%N) / 1000000 + ${WS_STOPPED_BOUND_MS:-10000} ))
   while :; do
     stat=$(ps -o stat= -p "$pid" 2>/dev/null)
     { [ -z "$stat" ] || [ "${stat:0:1}" = Z ]; } && return 0
@@ -7285,8 +10181,8 @@ stopped() {
   done
 }
 # The poll exists for that single-sample failure, so it is checked on its own: a process that exits on its own 1s
-# after the check is accepted, and a process still alive after the 10s bound is refused. The second one is left to
-# exit on its own rather than signalled.
+# after the check is accepted, and a process still alive at the bound is refused. The bound is shortened for this
+# case so it need not spend the production 10s; the default stays 10s for every caller that does not set it.
 sleep 1 &
 slowpid=$!
 t0=$(date +%s%N)
@@ -7299,10 +10195,10 @@ wait "$slowpid" 2>/dev/null || true
 sleep 60 &
 livepid=$!
 t0=$(date +%s%N)
-x=0; stopped "$livepid" || x=$?
+x=0; WS_STOPPED_BOUND_MS=1000 stopped "$livepid" || x=$?
 livems=$(( ( $(date +%s%N) - t0 ) / 1000000 ))
-[ "$x" = 1 ] && [ "$livems" -ge 9900 ] && [ "$livems" -lt 20000 ] \
-  && echo "the stopped check refuses a process alive past its 10s bound ok" \
+[ "$x" = 1 ] && [ "$livems" -ge 900 ] && [ "$livems" -lt 20000 ] \
+  && echo "the stopped check refuses a process alive past its 1s bound ok" \
   || ofail "stopped poll bound (${livems}ms, exit $x)"
 mkdir -p "$T/ocbin"; cat > "$T/ocbin/opencode" <<'STUB'
 #!/bin/bash
@@ -7326,7 +10222,7 @@ for arg in "$@"; do
     *) if [ "$in_file" = 1 ]; then file="$arg"; else msg="$arg"; fi ;;
   esac
 done
-line="$call stdin=$(readlink /proc/self/fd/0) config=$(jq -r '.permission.bash["*"]' <<< "${OPENCODE_CONFIG_CONTENT:-{\}}") plugins=$(jq -r '(.plugins // .plugin // []) | join(",")' <<< "${OPENCODE_CONFIG_CONTENT:-{\}}") msg=$(printf '%s' "$msg" | sha256sum | cut -d' ' -f1) msg_len=${#msg} custom=${OPENCODE_CONFIG:-none}"
+line="$call stdin=$(readlink /proc/self/fd/0) config=$(jq -r '.permission.bash["*"]' <<< "${OPENCODE_CONFIG_CONTENT:-{\}}") plugins=$(jq -r '(.plugins // .plugin // []) | join(",")' <<< "${OPENCODE_CONFIG_CONTENT:-{\}}") msg=$(printf '%s' "$msg" | sha256sum | cut -d' ' -f1) msg_len=${#msg} custom=${OPENCODE_CONFIG:-none} project_disable=${OPENCODE_CONFIG_PROJECT_DISABLE:-none}"
 [ -n "$variant" ] && line="$line variant=$variant"
 [ -n "$file" ] && line="$line file=$(stat -c %s "$file"):$(sha256sum "$file" | cut -d' ' -f1)"
 echo "$line" >> "$OC_CALLS"
@@ -7340,6 +10236,7 @@ case "$OC_STUB" in
   commit) echo y > ds-out.txt; git add ds-out.txt; git -c user.name=t -c user.email=t@t commit -qm "ds stub" >&2; t="$valid" ;;
   review) t='{"verdict":"merge","summary":"stand-in review","blocking":[],"suggestions":[]}' ;;
   reviewfind) t='{"verdict":"fix-first","summary":"stand-in findings","blocking":[{"file":"a.txt","line":6,"rule":3,"why":"same area"},{"file":"b.txt","line":30,"rule":7,"why":"elsewhere"}],"suggestions":[]}' ;;
+  reviewestimate) OC_SAMPLE="${OC_SAMPLE%/*}/opencode-estimate.jsonl"; t='{"verdict":"merge","summary":"stand-in estimate","blocking":[],"suggestions":[]}' ;;
   reviewdiff) [ -n "${OC_MSG_OUT:-}" ] && printf '%s' "$msg" > "$OC_MSG_OUT"; t='{"verdict":"merge","summary":"stand-in review","blocking":[],"suggestions":[]}' ;;
   fix) [ "$call" = continue ] && t="$valid" || t='{"status":"done"}' ;;
   cutoff) t='{"status":"done"' ;;
@@ -7361,6 +10258,16 @@ esac
 jq -c --arg t "$t" 'if .type == "text" then .part.text = $t else . end' "$OC_SAMPLE"
 STUB
 chmod +x "$T/ocbin/opencode"; ocr="$WS/runs/$slug"
+# WS_OPENCODE_BIN selects the client a builder runs; an unset or empty value is the opencode on PATH. The check has
+# its own scratch and stand-ins, so it runs alone too (selftest.sh --opencode-bin).
+ocbin_out=$(bash "$WS/scripts/opencode-bin-check.sh" 2>&1) \
+  && printf '%s\n' "$ocbin_out" \
+  || ofail "opencode-bin selection" "$ocbin_out"
+# A builder exports WS_OPENCODE_BIN into every command it runs. A child suite started with one set clears it at the
+# top before its PATH stand-ins resolve, so it runs the stand-ins rather than the named client.
+envself_out=$(bash "$WS/scripts/selftest.sh" --env-self-check 2>&1) \
+  && printf '%s\n' "$envself_out" \
+  || ofail "suite WS_OPENCODE_BIN clear" "$envself_out"
 task_msg=$(cat "$T/task.md"); task_sha=$(printf '%s' "$task_msg" | sha256sum | cut -d' ' -f1); task_len=${#task_msg}
 # exec replaces the calling subshell, so a backgrounded `oc ... &` has the helper's own PID and a TERM reaches its trap.
 oc() { PATH="$T/ocbin:$PATH" OC_CALLS="$T/oc-calls" OC_CHILD="$T/oc-child" OC_GRANDCHILD="$T/oc-grandchild" OC_MODELS="${OC_MODELS:-}" OC_MSG_OUT="${OC_MSG_OUT:-}" OC_SAMPLE="$WS/scripts/fixtures/opencode-sample.jsonl" WS_ZDR_PAGE="$Z" WS_TODAY="${OC_TODAY:-2026-10-31}" WS_RUN_DENY="${OC_DENY-$ocr/demo.deny}" OC_STUB="$1" exec "${@:2}"; }
@@ -7530,6 +10437,28 @@ out=$("$WS/scripts/dispatch.sh" --project "$slug" --temperature 1.0 --top-p 0.95
 grep -q 'Claude ignores --temperature and --top-p' <<< "$out" || sfail "claude warning"
 [ "$samp_ok" = 1 ] && echo "sampling reaches the OpenCode build agent, unset adds nothing and bad values are refused ok" \
   || { echo "sampling config FAILED:$samp_why"; cat "$T/samp-bad.out" "$T/samp-dispatch-bad.out" "$T/samp-dispatch.out" 2>/dev/null; jq . <<< "$samp" 2>/dev/null; exit 1; }
+# The builder context cap is OpenCode's compaction setting: the client's buffer is the room kept free below the
+# model window, so window - cap lands on the config, and an empty cap leaves the key out. A non-numeric or
+# impossible cap, or a Claude run, is refused. The sheets carry the tool-output rule the cap is measured with.
+cap_ok=1; cap_why=""
+cfail() { cap_ok=0; cap_why+=" $1"; }
+x=0; WS_BUILDER_CONTEXT_CAP=60000 WS_BUILDER_CONTEXT_WINDOW=1000000 \
+  "$WS/scripts/dispatch.sh" --project "$slug" --agent opencode --dry-run cap-oc "$T/task.md" >"$T/cap-dispatch.out" 2>&1 || x=$?
+{ [ "$x" = 0 ] && jq -e '.compaction.buffer == 940000' "$WS/runs/$slug/cap-oc.opencode.json" >/dev/null 2>&1; } || cfail "dispatch cap (exit $x)"
+"$WS/scripts/dispatch.sh" --project "$slug" --agent opencode --dry-run cap-empty "$T/task.md" >/dev/null 2>&1 || cfail "dispatch empty"
+jq -e 'has("compaction") | not' "$WS/runs/$slug/cap-empty.opencode.json" >/dev/null 2>&1 || cfail "empty has compaction"
+for bad in "abc:1000000" "0:1000000" "1000000:1000000"; do
+  cap=${bad%%:*}; win=${bad#*:}
+  x=0; WS_BUILDER_CONTEXT_CAP="$cap" WS_BUILDER_CONTEXT_WINDOW="$win" \
+    "$WS/scripts/dispatch.sh" --project "$slug" --agent opencode --dry-run "cap-bad-$cap" "$T/task.md" >"$T/cap-bad.out" 2>&1 || x=$?
+  { [ "$x" = 1 ] && grep -q 'WS_BUILDER_CONTEXT_CAP' "$T/cap-bad.out"; } || cfail "bad cap $bad (exit $x)"
+done
+x=0; WS_BUILDER_CONTEXT_CAP=60000 "$WS/scripts/dispatch.sh" --project "$slug" --agent claude --dry-run cap-claude "$T/task.md" >"$T/cap-claude.out" 2>&1 || x=$?
+{ [ "$x" = 1 ] && grep -q 'OpenCode' "$T/cap-claude.out"; } || cfail "claude cap (exit $x)"
+grep -qF 'Read a file with a line range or a limit instead of whole' "$WS/agents/builder.md" || cfail "builder sheet rule"
+grep -qF 'Read a file with a line range or a limit instead of whole' "$WS/agents/reviewer.md" || cfail "reviewer sheet rule"
+[ "$cap_ok" = 1 ] && echo "the context cap lands on OpenCode's compaction buffer, empty leaves it out and bad values are refused ok" \
+  || { echo "context cap config FAILED:$cap_why"; cat "$T/cap-dispatch.out" "$T/cap-bad.out" "$T/cap-claude.out" 2>/dev/null; exit 1; }
 # The wrapper refuses a missing, setuid or below-floor bwrap instead of falling back to an unsandboxed run. The floor
 # is the wrapper's default, so an override in the caller's environment is cleared; the override itself admits 0.9.
 sbx=1
@@ -7610,7 +10539,7 @@ const okScript = script(
   "cold-start-ok.sh",
   `#!/usr/bin/env bash
 printf '%s\\n' "$WS_PROJECT" >> ${JSON.stringify(counter)}
-printf 'project: demo\\nselected: demo pinned=%s\\n' "\${WS_PROJECT:-none}"
+printf 'project: demo\\nselected: demo pinned=%s caller=%s\\n' "\${WS_PROJECT:-none}" "\${WS_SESSION_ID:-none}"
 `,
 );
 const failScript = script("cold-start-fail.sh", '#!/usr/bin/env bash\necho stand-in exploded >&2\nexit 7\n');
@@ -7632,6 +10561,7 @@ assert.equal(first.system.length, 1, "one block is appended");
 assert.match(first.system[0], /^Session-start context from scripts\/cold-start\.sh/, "the header is one line");
 assert.match(first.system[0], /project: demo/);
 assert.match(first.system[0], /pinned=demo-project/, "the session environment reaches the script");
+assert.match(first.system[0], /caller=ses_one/, "the script gets the caller's session id to leave its own line out");
 assert.equal(runCount(), 1, "the script runs on the first request");
 
 const again = { system: [] };
@@ -7751,13 +10681,8 @@ node "$T/run-events-plugin.test.mjs" "$WS/scripts/opencode-plugins/run-events.js
 node "$WS/scripts/opencode-2x-check.mjs" "$WS/scripts/opencode-plugins-2x/deny-guard.js" "$WS/scripts/opencode-plugins-2x/run-events.js" \
   && echo "opencode 2.x plugins load and write records the tool reads ok" \
   || { echo "opencode 2.x plugins FAILED"; exit 1; }
-# A headless review passes --pure, so no external plugin loads. A builder names its run-events plugin in its
-# inline config; the workspace cold-start plugin returns early when WS_RUN_EVENTS is set, so the builder never
-# receives the orchestrator's brief. The inline config is checked on a real dispatch below.
-grep -q 'opencode run --pure --format json ' "$WS/scripts/opencode-review.sh" \
-  && ! grep -q 'opencode run --pure --format json ' "$WS/scripts/opencode-builder.sh" \
-  && grep -q 'WS_RUN_EVENTS' "$WS/scripts/opencode-builder.sh" \
-  && grep -q 'WS_RUN_EVENTS' "$WS/.opencode/plugins-1x/cold-start.js" \
+# The plugin isolation assertion is checked alone by --opencode-headless-plugin.
+opencode_plugin_isolation_case \
   && echo "opencode review runs pure and a builder names its event plugin ok" \
   || { echo "opencode headless plugin isolation FAILED"; exit 1; }
 # With no deny list the guard plugin registers nothing, so the launcher refuses before OpenCode starts.
@@ -7769,7 +10694,7 @@ rm -f "$T/oc-calls"; out=$(OPENCODE_CONFIG="$OC/opencode/orchestrator.json" oc v
 for _ in $(seq 200); do [ -f "$ocr/ocrun.pid" ] || break; sleep 0.1; done
 res=$(cat "$ocr/ocrun.result.txt" 2>/dev/null || true)
 [ ! -f "$ocr/ocrun.pid" ] && grep -q '^done: stand-in' <<< "$res" && ! grep -q '^FAIL' <<< "$res" && grep -q 'ok    no denied calls' <<< "$res" \
-  && grep -q '^cost=\$0.001591' <<< "$res"   && grep -Eq '^first stdin=/dev/null config=deny plugins=file://[^ ]*run-events\.js,file://[^ ]*deny-guard\.js msg=[0-9a-f]{64} msg_len=[0-9]+ custom=none$' "$T/oc-calls" \
+  && grep -q '^cost=\$0.0016' <<< "$res"   && grep -Eq '^first stdin=/dev/null config=deny plugins=file://[^ ]*run-events\.js,file://[^ ]*deny-guard\.js msg=[0-9a-f]{64} msg_len=[0-9]+ custom=none project_disable=1$' "$T/oc-calls" \
   && [ "$(grep '"type":"result"' "$ocr/ocrun.jsonl" | tail -1 | jq -r .opencode_version)" = 1.19.1 ] \
   && [ "$(grep '"type":"result"' "$ocr/ocrun.jsonl" | tail -1 | jq -r .model)" = opencode-go/deepseek-v4.1-flash ] \
   && grep -q 'opencode=1.19.1' <<< "$res" \
@@ -7783,16 +10708,16 @@ rm -f "$T/oc-argv" "$T/oc-env" "$T/oc-calls"
 ( OC_ARGV="$T/oc-argv" OC_ENV="$T/oc-env" WS_OPENCODE_LINE=2 oc valid "$WS/scripts/opencode-builder.sh" --model opencode-go/deepseek-v4.1-flash --variant low --budget 1 --config "$ocr/demo.opencode.json" --log "$ocr/oc2b.jsonl" --name "ws:$slug:oc2b" "$T/task.md" > "$ocr/oc2b.jsonl" 2>&1 ) || true
 grep -q '^run --standalone --format json --model opencode-go/deepseek-v4.1-flash#low ' "$T/oc-argv" \
   && ! grep -q -- '--variant' "$T/oc-argv" && ! grep -q 'file://' "$T/oc-calls" \
-  && grep -q "plugins=$WS/scripts/opencode-plugins-2x msg=" "$T/oc-calls" && grep -q '^events=.*oc2b\.events\.jsonl' "$T/oc-env" \
-  && echo "opencode 2.x builder runs standalone with the variant and the workspace plugin package ok" \
+  && grep -q "plugins=$WS/scripts/opencode-plugins-2x msg=" "$T/oc-calls" && grep -Eq ' project_disable=1$' "$T/oc-calls" && grep -q '^events=.*oc2b\.events\.jsonl' "$T/oc-env" \
+  && echo "opencode 2.x builder runs standalone with the variant, the workspace plugin package and no project config ok" \
   || ofail "opencode 2.x builder" "$(cat "$T/oc-argv" "$T/oc-env" "$T/oc-calls" 2>/dev/null)"
 rm -f "$T/oc-argv" "$T/oc-env" "$T/oc-calls"
 ( cd "$T" && OC_ARGV="$T/oc-argv" OC_ENV="$T/oc-env" WS_OPENCODE_LINE=2 oc review "$WS/scripts/opencode-review.sh" --model opencode-go/deepseek-v4.1-flash --variant low --budget 1 --config "$ocr/demo.opencode.json" --log "$ocr/oc2r.log" --name "ws:$slug:oc2r" "$T/task.md" > "$ocr/oc2r.log" 2>&1 ) || true
 grep -q '^run --standalone --format json --model opencode-go/deepseek-v4.1-flash#low ' "$T/oc-argv" \
   && ! grep -q -- '--pure' "$T/oc-argv" \
-  && grep -q "plugins=$WS/scripts/opencode-plugins-2x msg=" "$T/oc-calls" \
+  && grep -q "plugins=$WS/scripts/opencode-plugins-2x msg=" "$T/oc-calls" && grep -Eq ' project_disable=none$' "$T/oc-calls" \
   && grep -q '^events=.*oc2r\.log\.events\.jsonl' "$T/oc-env" && grep -qx "cwd=$WS" "$T/oc-env" \
-  && echo "opencode 2.x review runs standalone from the workspace with the pinned plugin package ok" \
+  && echo "opencode 2.x review runs standalone from the workspace with the pinned plugin package and the project config ok" \
   || ofail "opencode 2.x review" "$(cat "$T/oc-argv" "$T/oc-env" "$T/oc-calls" 2>/dev/null)"
 # The stand-in branches on its argv, not on the prompt text: a prompt that quotes the model-list command still
 # replays the sample reply and records the call, rather than printing the model list.
@@ -7813,7 +10738,7 @@ ocb valid oclong 1 "$T/long.md" || true
 line=$(cat "$T/oc-calls" 2>/dev/null || true)
 so=$(grep '"type":"result"' "$ocr/oclong.jsonl" | tail -1 | jq -c .structured_output)
 [ "$(jq -r .status <<< "$so")" = "done" ] && ! grep -q 'Argument list too long' "$ocr/oclong.jsonl" \
-  && grep -Eq "^first stdin=/dev/null config=deny plugins=file://[^ ]*run-events\\.js,file://[^ ]*deny-guard\\.js msg=[0-9a-f]{64} msg_len=[0-9]{1,3} custom=none file=${long_bytes}:${long_sha}$" <<< "$line" \
+  && grep -Eq "^first stdin=/dev/null config=deny plugins=file://[^ ]*run-events\\.js,file://[^ ]*deny-guard\\.js msg=[0-9a-f]{64} msg_len=[0-9]{1,3} custom=none project_disable=1 file=${long_bytes}:${long_sha}$" <<< "$line" \
   && echo "opencode prompt over the argv limit is attached as a file ok" || ofail "opencode long prompt file" "$line
 $so
 $(tail -5 "$ocr/oclong.jsonl" 2>/dev/null)"
@@ -7823,7 +10748,7 @@ rm -f "$T/oc-calls"
   --log "$ocr/oclong.review.jsonl" --name "ws:$slug:oclongrev" "$T/long.md" > "$ocr/oclong.review.jsonl" 2>&1 ) || true
 line=$(cat "$T/oc-calls" 2>/dev/null || true)
 [ "$(cut -d' ' -f1 "$T/oc-calls")" = first ] && ! grep -q 'Argument list too long' "$ocr/oclong.review.jsonl" \
-  && grep -Eq "^first stdin=/dev/null config=deny plugins= msg=[0-9a-f]{64} msg_len=[0-9]{1,3} custom=none file=${long_bytes}:${long_sha}$" <<< "$line" \
+  && grep -Eq "^first stdin=/dev/null config=deny plugins= msg=[0-9a-f]{64} msg_len=[0-9]{1,3} custom=none project_disable=none file=${long_bytes}:${long_sha}$" <<< "$line" \
   && echo "opencode review prompt over the argv limit is attached as a file ok" || ofail "opencode long review prompt file" "$line
 $(tail -5 "$ocr/oclong.review.jsonl" 2>/dev/null)"
 # A reply that is not a valid review, in a log with no session id, cannot be continued: the launcher notes it and
@@ -7841,7 +10766,7 @@ t0=$(date +%s); ocb slow ocslow 0.001; secs=$(( $(date +%s) - t0 ))
 child=$(cat "$T/oc-child" 2>/dev/null || true)
 so=$(grep '"type":"result"' "$ocr/ocslow.jsonl" | tail -1 | jq -c .structured_output)
 [ "$secs" -lt 15 ] && [ -n "$child" ] && stopped "$child" && [ "$(jq -r .status <<< "$so")" = partial ] \
-  && grep -q 'over the \$0.001 budget' <<< "$so" && [ "$(cat "$T/oc-calls")" = "first stdin=/dev/null config=deny plugins=file://$WS/scripts/opencode-plugins/run-events.js,file://$WS/scripts/opencode-plugins/deny-guard.js msg=$task_sha msg_len=$task_len custom=none" ] \
+  && grep -q 'over the \$0.001 budget' <<< "$so" && [ "$(cat "$T/oc-calls")" = "first stdin=/dev/null config=deny plugins=file://$WS/scripts/opencode-plugins/run-events.js,file://$WS/scripts/opencode-plugins/deny-guard.js msg=$task_sha msg_len=$task_len custom=none project_disable=1" ] \
   && echo "opencode run over budget is stopped and partial ok" || ofail "opencode budget stop (${secs}s)" "$(cat "$ocr/ocslow.jsonl")"
 kill "$child" 2>/dev/null || true
 # The TERM trap stops the same group: a signal to the launcher must not leave the stand-in's child behind.
@@ -7866,9 +10791,9 @@ child=$(cat "$T/oc-child" 2>/dev/null || true); grand=$(cat "$T/oc-grandchild" 2
 $(tail -5 "$ocr/ocleft.jsonl" 2>/dev/null)"
 # The same when the run times out: timeout's TERM reaches the launcher's trap, which ends the group.
 rm -f "$T/oc-calls" "$T/oc-child" "$T/oc-grandchild"
-t0=$(date +%s); x=0; ocbt 5 leftoverwait octmo || x=$?; secs=$(( $(date +%s) - t0 ))
+t0=$(date +%s); x=0; ocbt 1 leftoverwait octmo || x=$?; secs=$(( $(date +%s) - t0 ))
 child=$(cat "$T/oc-child" 2>/dev/null || true); grand=$(cat "$T/oc-grandchild" 2>/dev/null || true)
-[ "$x" = 124 ] && [ "$secs" -ge 5 ] && [ "$secs" -lt 30 ] && [ -n "$child" ] && [ -n "$grand" ] \
+[ "$x" = 124 ] && [ "$secs" -ge 1 ] && [ "$secs" -lt 30 ] && [ -n "$child" ] && [ -n "$grand" ] \
   && stopped "$child" && stopped "$grand" \
   && grep -q "leftover after the client exited: pid $child " "$ocr/octmo.jsonl" \
   && grep -q "leftover after the client exited: pid $grand " "$ocr/octmo.jsonl" \
@@ -8161,11 +11086,8 @@ $out
 row: $row"
 # review-compare --fix-first filters one round by name@<sha> (a prefix matches) and --dry-run prints the selected
 # cases with no review: two rounds of one name and one of another, their fix tasks under plans/. The cases run in
-# their own scratch workspace so the same function can be pointed at a pre-change copy of the script.
-review_compare_filter_cases "$WS" || of=1
-review_compare_cache_cases "$WS" || of=1
-review_compare_evidence_cases "$WS" || of=1
-review_doc_cases "$WS" || of=1
+# their own scratch workspace so the same function can be pointed at a pre-change copy of the script; they and the
+# document-review cases run in the background group started above.
 # Shadow reviews: with WS_REVIEW_SHADOW=opencode the deciding review starts a detached OpenCode review of the same
 # SHA and records the pair; a failing shadow is an error row and does not change the deciding review's exit;
 # shadow off starts nothing; a merge may remove the builder's worktree while the shadow runs, and the shadow
@@ -8216,24 +11138,45 @@ swt ocrvs || ofail "shadow row" "$(cat "$ocr/shadow/ocrvs-$ssh_ocrvs.log" 2>/dev
 row=$(srow ocrvs)
 [ "$x" = 1 ] && [ "$(cut -f3-9 <<< "$row")" = "$(printf '%s\tfix-first\t2\tfix-first\t2\t1\t1' "$ssh_ocrvs")" ] \
   && [ -f "$ocr/shadow/ocrvs-$ssh_ocrvs.json" ] && [ -f "$ocr/shadow/ocrvs-$ssh_ocrvs.md" ] \
-  && grep -qE '^[0-9.]+$' <<< "$(cut -f10 <<< "$row")" \
+  && grep -qE '^~?\$[0-9]+([.][0-9]+)?$' <<< "$(cut -f10 <<< "$row")" \
   && echo "review starts a detached shadow and records the pair ok" || ofail "shadow pair" "exit $x
 row: $row
 $(tail -5 "$ocr/shadow/ocrvs-$ssh_ocrvs.log" 2>/dev/null)"
 for _ in $(seq 50); do ! ls -d "$T"/.worktrees/ocrvs-shadow-* >/dev/null 2>&1 && break; sleep 0.1; done
 ! ls -d "$T"/.worktrees/ocrvs-shadow-* >/dev/null 2>&1 && echo "shadow removes its scratch worktree ok" || ofail "shadow scratch" "$(ls -d "$T"/.worktrees/ocrvs-shadow-* 2>/dev/null)"
+# A shadow's cost carries how it was measured: token-priced shows ~ and an unpriceable one names the reason, in the
+# console line and in the tsv record. The row is what a reader sees after the detached shadow is gone.
+ssh_ocrvest=$(snew ocrvest)
+x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES='opencode-go/deepseek-v4.1-flash=1,1,1,1,1' sreview ocrvest reviewestimate merge >/dev/null 2>&1 || x=$?
+swt ocrvest || ofail "shadow estimate row" "$(cat "$ocr/shadow/ocrvest-$ssh_ocrvest.log" 2>/dev/null)"
+slog="$ocr/shadow/ocrvest-$ssh_ocrvest.log"
+for _ in $(seq 100); do grep -q '^review-shadow: ' "$slog" 2>/dev/null && break; sleep 0.1; done
+[ "$x" = 0 ] && [ "$(cut -f10 <<< "$(srow ocrvest)")" = '~$5.0' ] && grep -qF 'cost ~$5.0' "$slog" \
+  && echo "a shadow priced from token classes prints and records ~\$X ok" || ofail "shadow estimate cost" "exit $x
+row: $(srow ocrvest)
+$(tail -3 "$slog" 2>/dev/null)"
+ssh_ocrvun=$(snew ocrvun)
+x=0; WS_ALLOWANCE_DB= WS_ALLOWANCE_PRICES= sreview ocrvun reviewestimate merge >/dev/null 2>&1 || x=$?
+swt ocrvun || ofail "shadow unpriced row" "$(cat "$ocr/shadow/ocrvun-$ssh_ocrvun.log" 2>/dev/null)"
+ulog="$ocr/shadow/ocrvun-$ssh_ocrvun.log"
+for _ in $(seq 100); do grep -q '^review-shadow: ' "$ulog" 2>/dev/null && break; sleep 0.1; done
+[ "$x" = 0 ] && [ "$(cut -f10 <<< "$(srow ocrvun)")" = '? (unmeasured: no price for opencode-go/deepseek-v4.1-flash)' ] \
+  && grep -qF 'cost ? (unmeasured: no price for opencode-go/deepseek-v4.1-flash)' "$ulog" \
+  && echo "a shadow no price can price prints and records its reason ok" || ofail "shadow unpriced cost" "exit $x
+row: $(srow ocrvun)
+$(tail -3 "$ulog" 2>/dev/null)"
 # Shadow off: the same review starts nothing and adds no row.
 snew ocrvoff >/dev/null
 n0=$(wc -l < "$ocr/review-shadow.tsv")
 x=0; PATH="$T/psbin:$T/ocbin:$PATH" PS_VERDICT=merge "$WS/bin/ws" --project "$slug" review ocrvoff >/dev/null 2>&1 || x=$?
-sleep 1
+# No shadow is started here, so there is no detached writer to give time to.
 [ "$x" = 0 ] && [ "$(wc -l < "$ocr/review-shadow.tsv")" = "$n0" ] && ! ls "$ocr"/shadow/ocrvoff-* >/dev/null 2>&1 \
   && echo "shadow off starts nothing ok" || ofail "shadow off" "exit $x, rows $n0 -> $(wc -l < "$ocr/review-shadow.tsv")"
 # Past the allowance hold the shadow is skipped with a logged note, and the deciding review stands.
 snew ocrvhold >/dev/null
 n0=$(wc -l < "$ocr/review-shadow.tsv"); al_now=$(date +%s); alshadow="$T/allowance-shadow.db"; al_db "$alshadow" "deepseek-v4-pro:2.7:3600"
 x=0; out=$(WS_ALLOWANCE_DB="$alshadow" WS_REVIEW_SHADOW_MODEL=opencode-go/deepseek-v4-pro sreview ocrvhold reviewfind merge 2>&1) || x=$?
-sleep 1
+# The shadow is skipped, so no detached writer exists to wait for.
 [ "$x" = 0 ] && grep -q 'shadow review skipped: opencode-go pool is past the 80% allowance hold' <<< "$out" \
   && grep -q 'ocrvhold .*allowance hold' "$ocr/shadow-skipped.log" && [ "$(wc -l < "$ocr/review-shadow.tsv")" = "$n0" ] && ! ls "$ocr"/shadow/ocrvhold-* >/dev/null 2>&1 \
   && echo "a shadow past the hold is skipped with a logged note ok" || ofail "shadow allowance skip" "exit $x
@@ -8290,8 +11233,8 @@ row=$(srow ocrvst)
   && echo "a shadow keeps the deciding review's pair when a later review overwrites the file ok" || ofail "shadow snapshot" "exit $x
 row: $row"
 out=$("$WS/bin/ws" --project "$slug" review-shadow 2>&1)
-grep -q "== $slug: 4 shadow review(s); verdict agreement 3/4; findings named 2/4 (recall 50%); shadow-only blocking 2; 1 error(s)" <<< "$out" \
-  && grep -q '^== total: 4 shadow review(s); verdict agreement 3/4; findings named 2/4' <<< "$out" \
+grep -q "== $slug: 6 shadow review(s); verdict agreement 5/6; findings named 2/4 (recall 50%); shadow-only blocking 2; 1 error(s)" <<< "$out" \
+  && grep -q '^== total: 6 shadow review(s); verdict agreement 5/6; findings named 2/4' <<< "$out" \
   && echo "ws review-shadow prints agreement, recall and shadow-only findings ok" || ofail "review-shadow report" "$out"
 # A review --out keys its OpenCode config and prompt by the out base: a shadow and a review-compare can review
 # the same name at the same time without overwriting each other's files.
@@ -8997,6 +11940,7 @@ git -C "$TT" init -q -b main
 cat > "$TT/run-tests.sh" <<'TEETH_RUNNER'
 #!/bin/bash
 set -e
+shopt -s nullglob
 for t in tests/test_*.sh; do . "$t"; done
 echo "all tests passed"
 TEETH_RUNNER
@@ -9004,8 +11948,26 @@ printf '#!/bin/sh\necho 3\n' > "$TT/calc.sh"; printf 'readme\n' > "$TT/README.md
 git -C "$TT" add -A; git -C "$TT" -c user.name=t -c user.email=t@t commit -qm init
 printf 'n\n' | "$WS/bin/ws" init "$TT" --tests "bash run-tests.sh" >/dev/null
 TTslug=$(basename "$TT" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
-# This check runs in its own subshell, so the parent's cleanup cannot see TTslug: remove its conf and runs here.
-trap 'rm -rf "$WS/plans/$TTslug" "$WS/runs/$TTslug"; rm -f "$WS/projects/$TTslug.conf"' EXIT
+# A second project with the default setup globs: the first project's own WS_TEETH_SETUP_GLOBS must not reach it.
+TS=$(mktemp -d)
+git -C "$TS" init -q -b main
+cat > "$TS/run-tests.sh" <<'TEETH_TS_RUNNER'
+#!/bin/bash
+set -e
+shopt -s nullglob
+for t in tests/test_*.sh; do . "$t"; done
+echo "all tests passed"
+TEETH_TS_RUNNER
+printf '#!/bin/sh\necho 1\n' > "$TS/calc.sh"; printf 'readme\n' > "$TS/README.md"; chmod +x "$TS/run-tests.sh" "$TS/calc.sh"
+git -C "$TS" add -A; git -C "$TS" -c user.name=t -c user.email=t@t commit -qm init
+printf 'n\n' | "$WS/bin/ws" init "$TS" --tests "bash run-tests.sh" >/dev/null
+TSslug=$(basename "$TS" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-' | sed 's/^-*//;s/-*$//')
+git -C "$TS" checkout -q -b agent/teeth-setup-custom main
+mkdir -p "$TS/custom"; printf 'export default {}\n' > "$TS/custom/setup.local.ts"
+git -C "$TS" add -A; git -C "$TS" -c user.name=t -c user.email=t@t commit -qm "a setup file named only by a project's own globs"
+git -C "$TS" checkout -q main
+# This check runs in its own subshell, so the parent's cleanup cannot see TTslug or TSslug: remove their confs and runs here.
+trap 'rm -rf "$WS/plans/$TTslug" "$WS/runs/$TTslug" "$WS/plans/$TSslug" "$WS/runs/$TSslug"; rm -f "$WS/projects/$TTslug.conf" "$WS/projects/$TSslug.conf"' EXIT
 TTbranch() { git -C "$TT" checkout -q main; git -C "$TT" checkout -q -b "$1" main; mkdir -p "$TT/tests"; }
 TTcommit() { git -C "$TT" add -A; git -C "$TT" -c user.name=t -c user.email=t@t commit -qm "$1"; }
 TTbranch agent/teeth-ok
@@ -9023,6 +11985,30 @@ TTcommit "calc returns 5, with a test that does not check it"
 TTbranch agent/teeth-docs
 printf 'more\n' >> "$TT/README.md"
 TTcommit "readme"
+TTbranch agent/teeth-setup
+mkdir -p "$TT/frontend/src/test" "$TT/word-addin"
+printf 'export default {}\n' > "$TT/frontend/src/test/setup.ts"
+printf '{"lockfileVersion":3}\n' > "$TT/frontend/package-lock.json"
+printf '{"lockfileVersion":3}\n' > "$TT/word-addin/package-lock.json"
+TTcommit "test setup and dependency lockfiles, with no test case"
+TTbranch agent/teeth-setup-case
+mkdir -p "$TT/frontend/src/test"
+printf 'export default {}\n' > "$TT/frontend/src/test/setup.ts"
+printf '#!/bin/sh\necho 8\n' > "$TT/calc.sh"
+cat > "$TT/tests/test_setup_case.sh" <<'TEETH_SETUP_CASE'
+got=$(sh ./calc.sh)
+[ "$got" = 8 ] || { echo "FAIL test_setup_case: got $got"; exit 1; }
+echo "ok test_setup_case"
+TEETH_SETUP_CASE
+TTcommit "test setup beside a real case for the production change"
+TTbranch agent/teeth-lockonly
+mkdir -p "$TT/frontend"
+printf '{"lockfileVersion":3}\n' > "$TT/frontend/package-lock.json"
+TTcommit "a lockfile under a subdirectory, with no test case"
+TTbranch agent/teeth-setup-custom
+mkdir -p "$TT/custom"
+printf 'export default {}\n' > "$TT/custom/setup.local.ts"
+TTcommit "a setup file named only by a project's own globs"
 TTbranch agent/teeth-newfail
 printf '#!/bin/sh\necho feature\n' > "$TT/feature.sh"
 cat > "$TT/tests/test_feature.sh" <<'TEETH_FEATURE'
@@ -9053,6 +12039,50 @@ tcheck teeth-ok '^teeth: ok$' 0 'reverted: calc.sh' && echo "teeth ok ok" || { e
 [ "$(sed -n 's/^sha: //p' "$WS/runs/$TTslug/teeth-ok.teeth.txt" | head -1)" = "$(git -C "$TT" rev-parse agent/teeth-ok)" ] || { echo "teeth ok: sha not the branch tip"; exit 1; }
 tcheck teeth-toothless '^teeth: toothless$' 1 'test files: tests/test_always.sh' && echo "teeth toothless ok" || { echo "teeth toothless FAILED"; exit 1; }
 tcheck teeth-docs '^teeth: n/a the branch changes no test file$' 0 && echo "teeth docs n/a ok" || { echo "teeth docs FAILED"; exit 1; }
+# Setup files add no test case: a branch that adds frontend/src/test/setup.ts and two lockfiles answers n/a, while a
+# real case beside the setup edit is still judged (the reverted calc.sh makes it report a failure). A branch that
+# changes only a lockfile under a subdirectory answers n/a for manifests.
+tsfail=0
+tcheck teeth-setup '^teeth: n/a the branch changes test setup, not a test case$' 0 'test files: frontend/src/test/setup.ts' \
+  && echo "teeth setup-only n/a ok" || { echo "teeth setup-only FAILED"; tsfail=1; }
+tcheck teeth-setup-case '^teeth: ok$' 0 'reverted: calc.sh' \
+  && echo "teeth setup beside a real case is judged ok" || { echo "teeth setup beside a real case FAILED"; tsfail=1; }
+tcheck teeth-lockonly '^teeth: n/a the branch changes only dependency manifests or lockfiles$' 0 \
+  && echo "teeth manifest-only n/a ok" || { echo "teeth manifest-only FAILED"; tsfail=1; }
+[ "$tsfail" = 0 ] || exit 1
+# A project's own setup globs replace the default list: the default frontend/src/test/setup.ts is a test case again,
+# so the suite runs and is toothless, while custom/setup.local.ts is setup. A second project with the default list is
+# run while the first project holds its custom list: its custom/setup.local.ts is no test file, not setup, so the
+# first project's list did not leak into the second run.
+cp "$WS/projects/$TTslug.conf" "$TT/conf.before-setup-globs"
+printf "WS_TEETH_SETUP_GLOBS=('custom/setup.local.*')\n" >> "$WS/projects/$TTslug.conf"
+x=0; "$WS/bin/ws" --project "$TTslug" teeth teeth-setup-custom >/dev/null 2>&1 || x=$?
+if [ "$x" = 0 ] && grep -qx 'teeth: n/a the branch changes test setup, not a test case' "$WS/runs/$TTslug/teeth-setup-custom.teeth.txt"; then
+  echo "teeth honors a project's setup globs ok"
+else
+  echo "FAIL teeth project setup globs (exit $x)"; cat "$WS/runs/$TTslug/teeth-setup-custom.teeth.txt" 2>/dev/null; exit 1
+fi
+x=0; "$WS/bin/ws" --project "$TSslug" teeth teeth-setup-custom >/dev/null 2>&1 || x=$?
+if [ "$x" = 0 ] && grep -qx 'teeth: n/a the branch changes no test file' "$WS/runs/$TSslug/teeth-setup-custom.teeth.txt" \
+  && [ ! -d "$TS/.worktrees/teeth-setup-custom.teeth" ]; then
+  echo "teeth keeps one project's setup globs out of another's run ok"
+else
+  echo "FAIL teeth setup globs leaked between projects (exit $x)"; cat "$WS/runs/$TSslug/teeth-setup-custom.teeth.txt" 2>/dev/null; exit 1
+fi
+x=0; "$WS/bin/ws" --project "$TTslug" teeth teeth-setup >/dev/null 2>&1 || x=$?
+cp "$TT/conf.before-setup-globs" "$WS/projects/$TTslug.conf"
+if [ "$x" = 1 ] && grep -qx 'teeth: toothless' "$WS/runs/$TTslug/teeth-setup.teeth.txt"; then
+  echo "teeth replaces the default setup globs with the project's list ok"
+else
+  echo "FAIL teeth default setup globs were not replaced (exit $x)"; cat "$WS/runs/$TTslug/teeth-setup.teeth.txt" 2>/dev/null; exit 1
+fi
+x=0; "$WS/bin/ws" --project "$TTslug" teeth teeth-setup-custom >/dev/null 2>&1 || x=$?
+if [ "$x" = 0 ] && grep -qx 'teeth: n/a the branch changes no test file' "$WS/runs/$TTslug/teeth-setup-custom.teeth.txt"; then
+  echo "teeth does not carry a project's setup globs into a later default run ok"
+else
+  echo "FAIL teeth setup globs persisted after the project's list was removed (exit $x)"; cat "$WS/runs/$TTslug/teeth-setup-custom.teeth.txt" 2>/dev/null; exit 1
+fi
+rm -f "$TT/conf.before-setup-globs"
 # The n/a fast path never reaches the test command: a stand-in that would leave a marker file and fail proves it did
 # not run, and no scratch worktree was made. The stand-in runs first on a branch that changes a test file, so a
 # marker that never appeared because the stand-in was ignored cannot pass as the fast path.
@@ -9063,14 +12093,22 @@ x=0; "$WS/bin/ws" --project "$TTslug" teeth teeth-ok >/dev/null 2>&1 || x=$?
 [ "$x" = 2 ] && grep -q '^teeth: error ' "$WS/runs/$TTslug/teeth-ok.teeth.txt" && [ -e "$TT/fastpath-ran" ] \
   && echo "teeth runs the stand-in test command on a test-changing branch ok" \
   || { echo "teeth fast path control FAILED (exit $x): the stand-in did not run where it must"; cat "$WS/runs/$TTslug/teeth-ok.teeth.txt" 2>/dev/null; exit 1; }
-rm -f "$TT/fastpath-ran"
-x=0; "$WS/bin/ws" --project "$TTslug" teeth teeth-docs >/dev/null 2>&1 || x=$?
+for spec in "teeth-docs|teeth: n/a the branch changes no test file" \
+  "teeth-setup|teeth: n/a the branch changes test setup, not a test case" \
+  "teeth-lockonly|teeth: n/a the branch changes only dependency manifests or lockfiles"; do
+  n="${spec%%|*}"; want="${spec#*|}"
+  rm -f "$TT/fastpath-ran"
+  x=0; "$WS/bin/ws" --project "$TTslug" teeth "$n" >/dev/null 2>&1 || x=$?
+  if [ "$x" = 0 ] && grep -qxF "$want" "$WS/runs/$TTslug/$n.teeth.txt" \
+    && [ ! -e "$TT/fastpath-ran" ] && [ ! -d "$TT/.worktrees/$n.teeth" ]; then
+    echo "teeth $n fast path runs no test command and makes no worktree ok"
+  else
+    echo "teeth $n n/a fast path FAILED (exit $x): the test command ran or the verdict moved"
+    cat "$WS/runs/$TTslug/$n.teeth.txt" 2>/dev/null; exit 1
+  fi
+  sed -n '1p' "$WS/runs/$TTslug/$n.teeth.txt" | sed 's/^/   teeth fast path: /'
+done
 cp "$TT/conf.before-fastpath" "$WS/projects/$TTslug.conf"
-[ "$x" = 0 ] && grep -qx 'teeth: n/a the branch changes no test file' "$WS/runs/$TTslug/teeth-docs.teeth.txt" \
-  && [ ! -e "$TT/fastpath-ran" ] && [ ! -d "$TT/.worktrees/teeth-docs.teeth" ] \
-  && echo "teeth n/a runs no test command and makes no worktree ok" \
-  || { echo "teeth n/a fast path FAILED (exit $x): the test command ran or the verdict moved"; cat "$WS/runs/$TTslug/teeth-docs.teeth.txt" 2>/dev/null; exit 1; }
-sed -n '1p' "$WS/runs/$TTslug/teeth-docs.teeth.txt" | sed 's/^/   teeth fast path: /'
 rm -f "$TT/conf.before-fastpath"
 tcheck teeth-newfail '^teeth: ok$' 0 'reverted: feature.sh' && echo "teeth new file failure ok" || { echo "teeth new file FAILED"; exit 1; }
 tcheck teeth-newcrash '^teeth: error ' 2 && echo "teeth crash before tests is an error ok" || { echo "teeth crash FAILED"; exit 1; }

@@ -39,7 +39,7 @@ while IFS= read -r slug; do
     for pidf in "$runs"/*.pid; do
       [ -f "$pidf" ] || continue
       n=$(basename "$pidf" .pid)
-      case "$n" in chain|serve-*) continue ;; esac
+      case "$n" in chain|serve-*|*.review|*.merge) continue ;; esac
       pid=$(cat "$pidf")
       pid_file_alive "$pidf" || continue
       started=$(stat -c %Y "$pidf" 2>/dev/null || date +%s)

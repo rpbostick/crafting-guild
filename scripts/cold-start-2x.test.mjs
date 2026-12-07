@@ -36,7 +36,7 @@ writeFileSync(counter, "");
 const coldStart = join(work, "cold-start-stand-in.sh");
 writeFileSync(
   coldStart,
-  `#!/usr/bin/env bash\necho run >> ${JSON.stringify(counter)}\nprintf 'BRIEF-RUN-%s\\n' "$(wc -l < ${JSON.stringify(counter)})"\n`,
+  `#!/usr/bin/env bash\necho run >> ${JSON.stringify(counter)}\nprintf 'BRIEF-RUN-%s SESSION-%s\\n' "$(wc -l < ${JSON.stringify(counter)})" "\${WS_SESSION_ID:-none}"\n`,
 );
 chmodSync(coldStart, 0o755);
 
@@ -78,6 +78,7 @@ assert.deepEqual(first.map((part) => part.type), ["text", "text"], "each part is
 const text = first.map((part) => part.text).join("\n");
 assert.match(text, /Session-start context from scripts\/cold-start\.sh --brief/, "the brief carries its header");
 assert.match(text, /BRIEF-RUN-1/, "the brief's own output is present");
+assert.match(text, /SESSION-ses_one/, "the brief gets the caller's session id to leave its own line out");
 assert.match(text, /index line/, "the memory index is present");
 assert.match(text, /FEEDBACK-BODY-SHORT/, "a feedback body is present");
 assert.doesNotMatch(text, /PROJECT-BODY-SECRET/, "a project memory's body is absent");
@@ -93,7 +94,8 @@ assert.match(compaction.system[0].text, /BRIEF-RUN-2/, "the compaction hook runs
 assert.equal(compaction.result, undefined, "the compaction hook does not replace the model's summary");
 assert.deepEqual(await systemEvent(hooks, "ses_one"), compaction.system, "requests after a compaction carry the fresh text");
 
-// The first request of a session records its id in runs/<slug>/session.id, once; a later session replaces it.
+// The first request of a session records its id in runs/<slug>/session.id, once; a later session replaces it. Nothing
+// else is written there: the client exports the id to every shell it runs, so no second record is needed.
 process.env.WS_MEMORY_DIR = "";
 process.env.WS_PROJECT = "fixture-slug";
 const runs = join(work, "runs", "fixture-slug");
@@ -101,12 +103,28 @@ mkdirSync(runs, { recursive: true });
 const recorder = await setup();
 await systemEvent(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec1\n", "the session id is recorded");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "only session.id is written, and no temp file is left");
 writeFileSync(join(runs, "session.id"), "ses_overwritten\n");
 await systemEvent(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_overwritten\n", "a later request does not write again");
 await systemEvent(recorder, "ses_rec2");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec2\n", "a new session records its id");
-assert.deepEqual(readdirSync(runs), ["session.id"], "no temp file is left");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "a new session still writes nothing but session.id");
+
+// A ws oc tab exports WS_TAB_PID, so the same id is recorded beside the project file under tabs/<pid>.session. A
+// shell without the tab identity still reads the project file.
+process.env.WS_TAB_PID = "4242";
+const tabRecorder = await setup();
+await systemEvent(tabRecorder, "ses_tab1");
+assert.equal(readFileSync(join(runs, "tabs", "4242.session"), "utf8"), "ses_tab1\n", "the tab's session id is recorded");
+assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_tab1\n", "the project session id is still written");
+assert.deepEqual(readdirSync(join(runs, "tabs")).sort(), ["4242.session"], "the tab record leaves no temp file");
+// A tab pid that is not digits would escape tabs/, so it writes no tab record and the session still starts.
+process.env.WS_TAB_PID = "not-a-pid";
+const badTab = await systemEvent(await setup(), "ses_badtab");
+assert.equal(badTab.length, 1, "a bad WS_TAB_PID still gives the session its context");
+assert.equal(existsSync(join(runs, "tabs", "not-a-pid.session")), false, "a bad WS_TAB_PID writes no tab record");
+delete process.env.WS_TAB_PID;
 
 // Without WS_PROJECT the slug comes from the first line of state/current.
 process.env.WS_PROJECT = "";
@@ -125,6 +143,20 @@ assert.equal(existsSync(join(tempRoot, "evil")), false, "no file is written outs
 assert.equal(existsSync(join(work, "runs", "..", "evil")), false, "no file is written beside runs/");
 assert.deepEqual(readdirSync(work).sort(), before, "the traversal slug writes nothing");
 delete process.env.WS_PROJECT;
+
+// A chat session is briefed with the one line cold-start.sh prints for it, records under runs/chat, and gets no
+// project memory block.
+process.env.WS_CHAT_DIR = join(work, "chat-dir");
+process.env.WS_CHAT_WORKSPACE = work;
+mkdirSync(join(work, "runs", "chat"), { recursive: true });
+const chat = await systemEvent(await setup(), "ses_chat");
+assert.equal(chat.length, 1, "a chat session gets one text part");
+assert.match(chat[0].text, /^BRIEF-RUN-\d+/, "the chat line is cold-start's own output");
+assert.doesNotMatch(chat[0].text, /Session-start context|index line/, "a chat session gets no brief header or memory");
+assert.equal(readFileSync(join(work, "runs", "chat", "session.id"), "utf8"), "ses_chat\n",
+  "a chat session records its id under runs/chat");
+delete process.env.WS_CHAT_DIR;
+delete process.env.WS_CHAT_WORKSPACE;
 
 // A failing script becomes one line and the session goes on.
 const broken = join(work, "cold-start-broken.sh");

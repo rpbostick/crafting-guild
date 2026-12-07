@@ -16,3 +16,4 @@ sources and unresolved rows are in `docs/opencode-2-api.md`).
 - The server is under `/api` (`/api/session`, `/api/skill`, `/api/tool`, `/api/event`, `/api/websearch`). On 2.2.7 the
   1.x `POST /session` and `GET /skill` answer 405, while `GET /tool` still serves the web UI HTML.
 - Run checks through `bin/ws-run`; do not switch a 2.x command to a 1.x spelling on this line.
+- A feature that rests on the client's session/project model (list scoping, which process runs a plugin, what marks a session live, a field's spelling or paging) gets its probe before the design: `reports/opencode-session-model.md` has the settled rows. Building the same feature from our wrapper's model cost five review rounds.

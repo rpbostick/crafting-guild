@@ -46,6 +46,10 @@ case " $* " in
     echo '{"type":"step_start","sessionID":"ses_asktest"}'
     exit 0 ;;
 esac
+if [ -n "${STANDIN_ENV_DUMP:-}" ]; then
+  printf 'chat_dir=%s\nchat_workspace=%s\nproject_disable=%s\n' \
+    "${WS_CHAT_DIR:-none}" "${WS_CHAT_WORKSPACE:-none}" "${OPENCODE_CONFIG_PROJECT_DISABLE:-none}" > "$STANDIN_ENV_DUMP"
+fi
 printf '%s\n' "$@" >> "$STANDIN_LOG/opencode.args"
 printf '%s' "${OPENCODE_CONFIG_CONTENT:-}" > "$STANDIN_LOG/config.json"
 text='THE STAND-IN ANSWER: scripts/ask.sh:1 holds the entry point.'
@@ -199,6 +203,43 @@ grep -qF "read the project's files under $repo by absolute path" "$args" \
 grep -qE '^model: opencode-go/deepseek-v4\.1-flash  cost: \$[0-9]+\.[0-9]+  minutes: [0-9]+  exit: 0$' <<< "$(head -n1 "$ans" 2>/dev/null)" \
   || fail "2.x answer header: $(head -n1 "$ans" 2>/dev/null)"
 case_end "ws ask on a 2.x line runs --standalone with the 2.x plugin package and grants --dir externally"
+
+# A chat tab exports its folder, workspace and project-config disable into its tool shell. An ask started there must
+# reach the stand-in with none of them, so it reads the project config rather than the chat path.
+case_start
+rm -f "$log/ask-env.txt" "$log/opencode.args"
+out=$(WS_CHAT_DIR="$repo/chat" WS_CHAT_WORKSPACE="$WS" OPENCODE_CONFIG_PROJECT_DISABLE=1 STANDIN_ENV_DUMP="$log/ask-env.txt" \
+  STANDIN_ASK_MODE=normal "$WS/bin/ws" --project "$slug" ask qenv "Does the child see a chat env?" 2>&1)
+"$WS/bin/ws" --project "$slug" bg wait ask-qenv --timeout 60 >/dev/null 2>&1 || true
+[ -s "$log/ask-env.txt" ] || fail "the stand-in saw no ask run for the chat-env case"
+grep -qxF 'chat_dir=none' "$log/ask-env.txt" || fail "ws ask passed WS_CHAT_DIR to its child: $(cat "$log/ask-env.txt" 2>/dev/null)"
+grep -qxF 'chat_workspace=none' "$log/ask-env.txt" || fail "ws ask passed WS_CHAT_WORKSPACE to its child: $(cat "$log/ask-env.txt" 2>/dev/null)"
+grep -qxF 'project_disable=none' "$log/ask-env.txt" || fail "ws ask passed OPENCODE_CONFIG_PROJECT_DISABLE to its child: $(cat "$log/ask-env.txt" 2>/dev/null)"
+case_end "ws ask clears a chat session's folder, workspace and project-config disable from its child"
+
+# --dir resolves the way the other ws commands resolve a path: the caller's directory when the path is a
+# directory there, else the same relative path under the project root. A relative path that exists under
+# either one starts and the started line names the directory used; one that exists under neither is refused
+# naming both candidates.
+case_start
+caller="$repo/.caller"
+mkdir -p "$repo/projdir" "$caller/callerdir"
+rm -f "$log/config.json" "$log/opencode.args"
+out=$(cd "$caller" && STANDIN_ASK_MODE=normal "$WS/bin/ws" --project "$slug" ask qproj "A project-root path." --dir projdir 2>&1)
+"$WS/bin/ws" --project "$slug" bg wait ask-qproj --timeout 60 >/dev/null 2>&1 || true
+[ -f "$runs/ask/qproj.md" ] || fail "a --dir under the project root did not start: ${out:-}"
+grep -qF "reading $repo/projdir" <<< "$out" || fail "the started line does not name the project-root directory: ${out:-}"
+out=$(cd "$caller" && STANDIN_ASK_MODE=normal "$WS/bin/ws" --project "$slug" ask qcaller "A caller path." --dir callerdir 2>&1)
+"$WS/bin/ws" --project "$slug" bg wait ask-qcaller --timeout 60 >/dev/null 2>&1 || true
+[ -f "$runs/ask/qcaller.md" ] || fail "a --dir under the caller's cwd did not start: ${out:-}"
+grep -qF "reading $caller/callerdir" <<< "$out" || fail "the started line does not name the caller's directory: ${out:-}"
+sx=0
+out=$(cd "$caller" && "$WS/bin/ws" --project "$slug" ask qnowhere "No path." --dir nowhere-dir 2>&1) || sx=$?
+[ "$sx" -ne 0 ] || fail "a --dir that exists nowhere exited 0"
+grep -qF "$caller/nowhere-dir" <<< "$out" || fail "the refusal does not name the caller's candidate: ${out:-}"
+grep -qF "$repo/nowhere-dir" <<< "$out" || fail "the refusal does not name the project candidate: ${out:-}"
+[ ! -e "$runs/bg/ask-qnowhere.pid" ] || fail "a --dir that exists nowhere started a job"
+case_end "--dir resolves under the caller's cwd or the project root and the message names the directory used"
 
 [ "$rc" = 0 ] && echo "ws ask checks ok"
 exit "$rc"

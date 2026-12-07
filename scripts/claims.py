@@ -3,9 +3,10 @@
 
 Reads the added prose and comment lines in a branch diff and prints, at most 20,
 the sentences that make a claim about behaviour (only, every, always, never,
-all, must, cannot, regardless, except) as ``<file>:<line>: <sentence>``, each
-line cut at 200 characters. The reviewer checks each against the code that does
-it; this is an input, not a verdict.
+all, must, cannot, regardless, except) or carry a count (a number before a
+plural noun, or ``N of M``) as ``<file>:<line>: <sentence>``, each line cut at
+200 characters. Scope-word sentences come first, then counts. The reviewer
+checks each against the code that does it; this is an input, not a verdict.
 
 Test files and ``.ws-evidence/`` are skipped: a claim there is about a test or a
 log, not the product. The branch diff is scanned rather than the tip file, so a
@@ -35,6 +36,15 @@ CLAIM_WORD = re.compile(
     r"\b(?:only|every|always|never|all|must|cannot|regardless|except)\b",
     re.I,
 )
+NUMBER = (
+    r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|hundred)"
+)
+# A plural noun follows the number directly ("69 entries", "three cases"). The pattern rejects the singular
+# endings -us, -is and -ss ("status", "analysis", "address") that a bare trailing-s test would take for plural.
+PLURAL_NOUN = r"[A-Za-z][A-Za-z'-]+[^sui]s\b"
+COUNT_PLURAL = re.compile(r"\b" + NUMBER + r"\s+" + PLURAL_NOUN, re.I)
+COUNT_OF = re.compile(r"\b" + NUMBER + r"\s+of\s+" + NUMBER + r"\b", re.I)
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 TRAILING_SLASH_COMMENT = re.compile(r"(?<![:/])//(.*)$")
 CAP = 20
@@ -226,6 +236,7 @@ def main():
     globs = tuple(args.test_glob) or DEFAULT_TEST_GLOBS
 
     found = []
+    counted = []
     for status, path in changed_files(args.repo, args.base, args.tip):
         if status not in "AM":
             continue
@@ -247,17 +258,22 @@ def main():
             if not fragment:
                 continue
             for sentence in sentences(fragment):
-                if not CLAIM_WORD.search(sentence):
-                    continue
-                rendered = "%s:%d: %s" % (path, number, sentence)
-                found.append(rendered[:MAX_LINE])
-                if len(found) >= CAP:
-                    break
+                if CLAIM_WORD.search(sentence):
+                    rendered = "%s:%d: %s" % (path, number, sentence)
+                    found.append(rendered[:MAX_LINE])
+                    if len(found) >= CAP:
+                        break
+                elif COUNT_PLURAL.search(sentence) or COUNT_OF.search(sentence):
+                    rendered = "%s:%d: %s" % (path, number, sentence)
+                    counted.append(rendered[:MAX_LINE])
+                    if len(counted) >= CAP:
+                        break
             if len(found) >= CAP:
                 break
         if len(found) >= CAP:
             break
 
+    found = (found + counted)[:CAP]
     if not found:
         print("none")
         return 0

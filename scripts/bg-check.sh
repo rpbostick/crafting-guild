@@ -140,6 +140,48 @@ opencode --version >/dev/null 2>&1
 wake_sent ses_bgtest "bg waker exited 7; log runs/$slug/bg/waker.log" || fail "wake call after a late --version: $(cat "$log/opencode.args")"
 case_end "ws bg --wake sends the exit code and log path"
 
+# With a recorded session and no --wake, one warning goes to stderr and the command still starts. `out` is stdout
+# alone, so the warning's stream is checked, and the pid file proves the run continued past the warning.
+case_start
+printf 'ses_bgidle\n' > "$runs/session.id"
+out=$(ws bg run nowake -- sleep 30 2>"$repo/nowake.err")
+grep -q 'bg nowake started' <<< "$out" || fail "run output with no --wake: ${out:-}"
+[ -f "$runs/bg/nowake.pid" ] || fail "the warned run wrote no pid file"
+warn='ws bg run: no --wake given, so nothing will tell you when this exits; add --wake current'
+[ "$(grep -cF -- "$warn" "$repo/nowake.err")" = 1 ] || fail "warning count: $(cat "$repo/nowake.err")"
+[ "$(wc -l < "$repo/nowake.err")" = 1 ] || fail "stderr held more than the warning: $(cat "$repo/nowake.err")"
+ws bg stop nowake >/dev/null 2>&1 || true
+case_end "ws bg run warns once on stderr when a session exists and no --wake is given"
+
+# --wake current is the requested notification, so the same recorded session draws no warning. An empty
+# OPENCODE_SESSION_ID keeps the run to the file's id, as a plain shell would.
+case_start
+printf 'ses_bgtest\n' > "$runs/session.id"
+rm -f "$log/opencode.args"
+out=$(OPENCODE_SESSION_ID='' ws bg run nowake-wake --wake current -- bash -c 'exit 0' 2>"$repo/nowake-wake.err")
+grep -q 'bg nowake-wake started' <<< "$out" || fail "run output with --wake: ${out:-}"
+ws bg wait nowake-wake --timeout 10 >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do wake_ran && break; sleep 0.2; done
+[ ! -s "$repo/nowake-wake.err" ] || fail "warning with --wake: $(cat "$repo/nowake-wake.err")"
+rm -f "$runs/session.id"
+case_end "ws bg run with --wake current prints no warning"
+
+# No session id means no idle session to wake: absent and empty both stay silent, since a scripted caller would only
+# get noise.
+case_start
+rm -f "$runs/session.id"
+out=$(ws bg run nosession -- sleep 30 2>"$repo/nosession.err")
+grep -q 'bg nosession started' <<< "$out" || fail "run output with no session: ${out:-}"
+[ ! -s "$repo/nosession.err" ] || fail "warning with no session id: $(cat "$repo/nosession.err")"
+ws bg stop nosession >/dev/null 2>&1 || true
+: > "$runs/session.id"
+out=$(ws bg run emptysession -- sleep 30 2>"$repo/emptysession.err")
+grep -q 'bg emptysession started' <<< "$out" || fail "run output with an empty session id: ${out:-}"
+[ ! -s "$repo/emptysession.err" ] || fail "warning with an empty session id: $(cat "$repo/emptysession.err")"
+ws bg stop emptysession >/dev/null 2>&1 || true
+rm -f "$runs/session.id"
+case_end "ws bg run prints no warning when no session id exists or it is empty"
+
 # A relative command path is resolved against the caller's directory, not runs/<slug>/ where the command runs: the
 # orchestrator brief's `-- bin/ws wait <name>` from the workspace root exits 0 and wakes. An absolute path is the control.
 for form in relative absolute; do

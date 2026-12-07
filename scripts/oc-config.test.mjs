@@ -107,7 +107,10 @@ writeFileSync(fixturePath, `PROJECT_PATH="${root}"\nPROJECT_BRANCH="main"\nTEST_
 
 const launch = (line) => spawnSync(join(root, "bin", "ws"), ["oc", fixtureSlug, "--print"], {
   cwd: root,
-  env: { ...process.env, HOME: home, WS_OPENCODE_LINE: line, WS_OC_PORT: "45996" },
+  env: {
+    ...process.env, HOME: home, WS_OPENCODE_LINE: line, WS_OC_PORT: "45996",
+    WS_TAB_RUNS_ROOT: join(home, "tabs"),
+  },
   encoding: "utf8",
   timeout: 120000,
 });
@@ -166,7 +169,7 @@ const sessionSlug = `oc-config-session-${process.pid}`;
 const sessionConf = join(root, "projects", `${sessionSlug}.conf`);
 writeFileSync(sessionConf, `PROJECT_PATH="${root}"\nPROJECT_BRANCH="main"\nTEST_CMD="true"\n`);
 const startSession = (stateHome) => {
-  const env = { ...process.env, HOME: sessionHome, PATH: `${stubBin}:${process.env.PATH}`, WS_OPENCODE_LINE: "2", XDG_STATE_HOME: stateHome };
+  const env = { ...process.env, HOME: sessionHome, PATH: `${stubBin}:${process.env.PATH}`, WS_OPENCODE_LINE: "2", XDG_STATE_HOME: stateHome, WS_TAB_RUNS_ROOT: join(sessionHome, "tabs") };
   delete env.OPENCODE_PASSWORD;
   delete env.OPENCODE_SERVER_PASSWORD;
   return spawnSync(join(root, "bin", "ws"), ["oc", sessionSlug, "--port", "45998"], { cwd: root, env, encoding: "utf8", timeout: 120000 });
@@ -206,7 +209,10 @@ function live(bin) {
   const runs = join(root, "runs", slug);
   try {
     const print = spawnSync(join(root, "bin", "ws"), ["oc", slug, "--print"], {
-      cwd: root, env: { ...process.env, HOME: join(base, "home"), WS_OPENCODE_LINE: "2", WS_OC_PORT: "45997" },
+      cwd: root, env: {
+        ...process.env, HOME: join(base, "home"), WS_OPENCODE_LINE: "2", WS_OC_PORT: "45997",
+        WS_TAB_RUNS_ROOT: join(base, "tabs"),
+      },
       encoding: "utf8", timeout: 120000,
     });
     assert.equal(print.status, 0, `ws oc --print on 2.x exits 0: ${print.stderr}`);

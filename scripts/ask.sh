@@ -76,7 +76,23 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$question" ] || usage
-[ -d "$dir" ] || die "no directory $dir"
+# --dir follows ws_path's rule with the project as the fallback: an absolute path is used as given, and a
+# relative one is the caller's directory when it holds a directory there, else the same path under the project
+# root. The resolved path is absolute because ask-run checks it after ws bg has moved to its own working directory.
+dir_given="$dir"
+case "$dir_given" in
+  /*) dir_candidates=("$dir_given") ;;
+  *) dir_candidates=("$PWD/$dir_given" "$PROJECT_PATH/$dir_given") ;;
+esac
+dir=""
+for candidate in "${dir_candidates[@]}"; do
+  if [ -d "$candidate" ]; then dir="$candidate"; break; fi
+done
+if [ -z "$dir" ]; then
+  tried="${dir_candidates[0]}"
+  for candidate in "${dir_candidates[@]:1}"; do tried="$tried and $candidate"; done
+  die "no directory $dir_given (tried $tried)"
+fi
 pid_file_alive "$RUNS/bg/ask-$name.pid" && die "ask $name is already running (wait: ws bg wait ask-$name)"
 case "$model" in */*) ;; *) die "ws ask takes a provider/model ID for --model, not '$model'" ;; esac
 [[ $budget =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--budget is not a dollar amount: $budget"
@@ -113,4 +129,4 @@ cmd=(bash "$WS/scripts/ask-run.sh" --project "$SLUG" --name "$name" --model "$mo
 [ -z "$sid" ] || cmd+=(--session "$sid" --append)
 [ -z "$wake" ] || cmd+=(--wake "$wake")
 "$WS/scripts/bg.sh" --project "$SLUG" run "ask-$name" -- "${cmd[@]}" || exit 1
-echo "ask $name started: answer runs/$SLUG/ask/$name.md (wait: ws bg wait ask-$name)"
+echo "ask $name started: reading $dir; answer runs/$SLUG/ask/$name.md (wait: ws bg wait ask-$name)"

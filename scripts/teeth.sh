@@ -6,7 +6,9 @@
 # the suite, so adding cases to it is a test change teeth can judge.
 # Usage: teeth.sh [--project slug] <name>
 # Writes runs/<slug>/<name>.teeth.txt (verdict, sha, files, last 40 log lines) and runs/<slug>/logs/<name>.teeth.log.
-# Exit: 0 ok, 1 toothless, 0 n/a, 2 error (a run that crashed before reporting a test failure).
+# Exit: 0 ok, 1 toothless, 0 n/a, 2 error (a run that crashed before reporting a test failure). The n/a verdicts are
+# "the branch changes no test file", "the branch changes only test files", "the branch changes test setup, not a test
+# case", and "the branch changes only dependency manifests or lockfiles".
 # A runner that counts a crash at import or collection as a failed suite (jest's "Test Suites: 1 failed") reads as
 # ok, not error: the only evidence is the runner's own report of a failing test, which such a crash also names.
 set -uo pipefail
@@ -90,6 +92,20 @@ if [ ${#TEST_GLOBS[@]} -eq 0 ]; then
   # answers n/a below without handing the line to it.
   if [ -n "$runnable" ]; then suite=$(test_cmd_suite "$TEST_CMD"); fi
 fi
+# A setup file is a test file that configures the runner rather than adding a case. It is matched before TEST_GLOBS:
+# a setup file that also matches a test glob still adds no case, and a setup-only branch has nothing teeth can bite.
+if [ ${#WS_TEETH_SETUP_GLOBS[@]} -eq 0 ]; then
+  WS_TEETH_SETUP_GLOBS=('conftest.py' '*/conftest.py' '*/test/setup.*' '*/tests/setup.*' '*/__tests__/setup.*'
+    '*jest.config.*' '*vitest.config.*' '*playwright.config.*' '*.conftest.*')
+fi
+is_setup() { # <path>
+  local f="$1" g
+  for g in "${WS_TEETH_SETUP_GLOBS[@]}"; do
+    # shellcheck disable=SC2053  # WS_TEETH_SETUP_GLOBS are globs on purpose
+    [[ "$f" == $g ]] && return 0
+  done
+  return 1
+}
 is_test() { # <path>
   local f="$1" g
   if [ -n "$suite" ] && [ "$f" = "$suite" ]; then return 0; fi
@@ -99,19 +115,52 @@ is_test() { # <path>
   done
   return 1
 }
+# A dependency manifest or lockfile records resolved versions; on its own it adds no test case that a production
+# change could fail. The name is matched after the last slash so the same names count under any subdirectory.
+is_manifest() { # <path>
+  local base="${1##*/}"
+  case "$base" in
+    package-lock.json|package.json|npm-shrinkwrap.json|yarn.lock|pnpm-lock.yaml|poetry.lock|pyproject.toml|\
+    go.sum|go.mod|Cargo.lock|Gemfile.lock|requirements*.txt) return 0 ;;
+  esac
+  return 1
+}
 
 changed=()
 if ! changed_text=$(git -C "$PROJECT_PATH" diff --name-only --no-renames "$base" "$tip"); then
   finish 2 "teeth: error cannot list the files the branch changed" "" ""
 fi
 [ -n "$changed_text" ] && mapfile -t changed <<< "$changed_text"
-tests=(); code=()
+tests=(); cases=(); code=()
 for f in "${changed[@]}"; do
-  if is_test "$f"; then tests+=("$f"); else code+=("$f"); fi
+  if is_setup "$f"; then
+    tests+=("$f")
+  elif is_test "$f"; then
+    tests+=("$f"); cases+=("$f")
+  else
+    code+=("$f")
+  fi
 done
 testline=""; [ ${#tests[@]} -gt 0 ] && testline="test files: ${tests[*]}"
-# The fast path, before any worktree: with no changed test file there is nothing a bite could be proved by, so the
-# test command is not run at all. Called from every review it keeps a docs or production-only branch cheap.
+# The fast paths run before any worktree, so the test command is not run at all:
+# - every changed test file is setup: it adds no case for a production change to bite;
+# - every non-test change is a manifest or lockfile and no test case came with it: a dependency bump alone adds no
+#   case either. A real test case beside a manifest is judged, so a behaviour change that reaches the suite is not
+#   hidden.
+if [ ${#tests[@]} -gt 0 ] && [ ${#cases[@]} -eq 0 ]; then
+  finish 0 "teeth: n/a the branch changes test setup, not a test case" "$testline" ""
+fi
+if [ ${#code[@]} -gt 0 ] && [ ${#cases[@]} -eq 0 ]; then
+  all_manifests=true
+  for f in "${code[@]}"; do
+    if ! is_manifest "$f"; then all_manifests=false; break; fi
+  done
+  if [ "$all_manifests" = true ]; then
+    finish 0 "teeth: n/a the branch changes only dependency manifests or lockfiles" "$testline" ""
+  fi
+fi
+# With no changed test file there is nothing a bite could be proved by; this keeps a docs or production-only branch
+# cheap.
 if [ ${#tests[@]} -eq 0 ]; then
   finish 0 "teeth: n/a the branch changes no test file" "" ""
 fi

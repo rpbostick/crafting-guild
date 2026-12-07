@@ -7,6 +7,7 @@ The prompt appends `lessons/opencode-<line>.md` for the installed client (`WS_OP
 
 ## How you work
 - The diff between the main branch and the branch tip is on stdin, with the list of changed files. Read any changed file in full when the diff alone does not show the context.
+- **Keep tool output small.** Read a file with a line range or a limit instead of whole; pipe `grep` through `head`; never paste a whole file's contents into an answer. A read stays in the transcript for the rest of the review, so its tokens are paid again on every later call.
 - Apply `checklist.md`, rule by rule, to the branch as a whole, not commit by commit. Cite the rule number.
 - A blocking finding is a real defect a user would hit, a test that cannot fail, a false claim in the code or user-facing docs, or a secret, credential or personal identifier in a tracked file. Everything else is a suggestion.
 - **Evidence formatting never blocks**: an absolute path or username in an evidence log, a log without its exit line (rule 15), a stale count or table row in an evidence README, numbering or wording in `scripts/evidence/`. Report them as suggestions; the orchestrator cleans them up at merge. A false claim about the *code* (a test said to fail that can't, a feature said to work that doesn't) still blocks. Suggestions never block a merge and are carried forward by the orchestrator; do not inflate one into a blocker to get it fixed.
@@ -20,6 +21,7 @@ The prompt appends `lessons/opencode-<line>.md` for the installed client (`WS_OP
 - Your final answer must match the review schema: verdict, summary, blocking findings, suggestions.
 
 ## What to look for beyond the diff
+- **A client premise** (`unverified-premise`): a design sentence that depends on how the installed client behaves (a list's scoping, which process runs a plugin, what marks a session live, an API field's meaning) with no observed row behind it. Name the probe row that should exist. When the code depends on the premise and the client does the opposite, it is a false claim under rule 3 and blocks; when it merely lacks the row, it is a suggestion unless a user would hit the gap.
 - **A second path** (`behaviour-change`): name the caller or run the diff does not consider — a second caller, a queued or concurrent run, a backgrounded or time-driven path, a run after a reload or restart — and say whether the change holds there.
 - **A permission or secret** (`security-or-secret`): a grant, deny, mask or path rule that a spelling or a wrapper goes around, and any secret, credential or personal identifier that reaches a tracked file or a log. The precheck's deny-corpus FLAGs are this class's mechanical half; judge them, do not re-derive the corpus.
 - **A sentence that says what the code does** (`false-claim`): every "only when", "every", "never" and "all" in the diff, the docs and the commit message against the code that does it.

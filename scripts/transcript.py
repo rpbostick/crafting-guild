@@ -31,8 +31,9 @@ def run_metrics(path):
 
     A message is logged once per content block, each copy with its usage, so context is counted once per message
     id (the last copy's). OpenCode logs one step_finish per model call, and each is one turn. Without a result event
-    (a killed run) the totals come from the messages, and cost, minutes and denials are unknown (empty).
-    """
+    (a killed run) the totals come from the messages, and cost, minutes and denials are unknown (empty). A token
+    class no message carries is empty too, so a measured 0 (the class is present with value 0) stays distinguishable
+    from a class the log never recorded."""
     per_message, result = {}, None
     for event in events(path):
         if event.get("type") == "assistant":
@@ -46,19 +47,27 @@ def run_metrics(path):
         elif event.get("type") == "result":
             result = event
     contexts = [context_tokens(u) for u in per_message.values()]
+    usages = list(per_message.values())
+    measured_output = any("output_tokens" in usage and usage["output_tokens"] is not None for usage in usages)
+    measured_cache = any("cache_read_input_tokens" in usage and usage["cache_read_input_tokens"] is not None
+                         for usage in usages)
     out = {
-        "turns": len(per_message),
-        "peak_context": max(contexts, default=0),
-        "mean_context": round(sum(contexts) / len(contexts)) if contexts else 0,
-        "output_tokens": sum(u.get("output_tokens") or 0 for u in per_message.values()),
-        "cache_reads": sum(u.get("cache_read_input_tokens") or 0 for u in per_message.values()),
+        "turns": len(per_message) if per_message else "",
+        "peak_context": max(contexts) if contexts else "",
+        "mean_context": round(sum(contexts) / len(contexts)) if contexts else "",
+        "output_tokens": sum(u.get("output_tokens") or 0 for u in usages) if measured_output else "",
+        "cache_reads": (sum(u.get("cache_read_input_tokens") or 0 for u in usages)
+                        if measured_cache else ""),
         "cost": "", "minutes": "", "denied": "",
     }
     if result is not None:
         usage = result.get("usage") or {}
-        out["turns"] = result.get("num_turns", out["turns"])
-        out["output_tokens"] = usage.get("output_tokens", out["output_tokens"])
-        out["cache_reads"] = usage.get("cache_read_input_tokens", out["cache_reads"])
+        if result.get("num_turns") is not None:
+            out["turns"] = result["num_turns"]
+        if usage.get("output_tokens") is not None:
+            out["output_tokens"] = usage["output_tokens"]
+        if usage.get("cache_read_input_tokens") is not None:
+            out["cache_reads"] = usage["cache_read_input_tokens"]
         if result.get("total_cost_usd") is not None:
             out["cost"] = round(result["total_cost_usd"], 4)
         if result.get("duration_ms") is not None:

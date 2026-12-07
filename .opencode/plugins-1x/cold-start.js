@@ -66,7 +66,7 @@ async function readMemory(dir, cap) {
   return [MEMORY_HEADER, index.text, ...bodies, ...notes].join("\n\n");
 }
 
-function runScript(name, script, args, cwd, timeoutMs) {
+function runScript(name, script, args, cwd, timeoutMs, extraEnv = {}) {
   return new Promise((resolve) => {
     let settled = false;
     let child;
@@ -91,7 +91,7 @@ function runScript(name, script, args, cwd, timeoutMs) {
     try {
       child = spawn("bash", [script, ...args], {
         cwd,
-        env: process.env,
+        env: { ...process.env, ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
       });
@@ -123,14 +123,24 @@ export const ColdStartPlugin = async (input = {}, options = {}) => {
   // so the builder runs without it and this guard keeps the session brief and the memory out of the builder's prompt.
   if (process.env.WS_RUN_EVENTS) return {};
   const opts = options ?? {};
-  const cwd = input.directory ?? process.cwd();
+  // A chat session runs in its own folder with the plugins loaded from the workspace: the chat folder is the
+  // project OpenCode reads (and writes) in, while the scripts, state and runs stay in the workspace.
+  const chat = (process.env.WS_CHAT_DIR ?? "").trim() !== "";
+  const cwd = chat
+    ? (process.env.WS_CHAT_WORKSPACE ?? "").trim() || process.cwd()
+    : input.directory ?? process.cwd();
   const script = opts.script ?? join(cwd, "scripts", "cold-start.sh");
   const settings = opts.settings ?? join(cwd, "scripts", "memory-settings.sh");
   const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : BRIEF_TIMEOUT_MS;
   const contexts = new Map();
 
-  const readBrief = async () => {
-    const result = await runScript("cold-start", script, ["--brief"], cwd, timeoutMs);
+  // The brief names the workspace's other live sessions, so it needs this session's own id to leave that line out;
+  // the id goes in WS_SESSION_ID for the one spawned run only.
+  const readBrief = async (sessionID) => {
+    const caller = sessionID && sessionID !== "unknown" ? { WS_SESSION_ID: sessionID } : {};
+    const result = await runScript("cold-start", script, ["--brief"], cwd, timeoutMs, caller);
+    // A chat session's start is the one line cold-start.sh prints for it, with no header and no memory block.
+    if (chat) return result.ok ? result.text : failureNote(result.reason);
     return result.ok ? `${HEADER}\n${result.text}` : failureNote(result.reason);
   };
 
@@ -149,13 +159,16 @@ export const ColdStartPlugin = async (input = {}, options = {}) => {
     }
   };
 
-  // `ws wake current` and `ws bg run --wake current` read runs/<slug>/session.id, since a session cannot otherwise
-  // name its own id. A missing project or runs directory skips it: the session must start whatever this does.
+  // `ws wake current` and `ws bg run --wake current` are the caller's own OPENCODE_SESSION_ID, which the client
+  // exports into every command it runs; runs/<slug>/session.id is the fallback for a shell the client did not start
+  // (cron, a systemd unit, a terminal). Two tabs on one project both write that file, so the last tab to record itself
+  // wins for a shell that carries no id. A missing project or runs directory skips the write: the session must start
+  // whatever this does.
   const recorded = new Set();
   const recordSession = async (sessionID) => {
     if (recorded.has(sessionID) || sessionID === "unknown") return;
     recorded.add(sessionID);
-    const slug = process.env.WS_PROJECT;
+    const slug = chat ? "chat" : process.env.WS_PROJECT;
     if (!slug) return;
     const dir = join(cwd, "runs", slug);
     const temp = join(dir, `.session.id.${process.pid}`);
@@ -170,7 +183,9 @@ export const ColdStartPlugin = async (input = {}, options = {}) => {
   const contextFor = (sessionID) => {
     let context = contexts.get(sessionID);
     if (context === undefined) {
-      context = Promise.all([readBrief(), readMemoryBlock()]).then((blocks) => blocks.filter(Boolean));
+      context = chat
+        ? readBrief(sessionID).then((text) => [text].filter(Boolean))
+        : Promise.all([readBrief(sessionID), readMemoryBlock()]).then((blocks) => blocks.filter(Boolean));
       contexts.set(sessionID, context);
     }
     return context;

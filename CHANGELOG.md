@@ -2,6 +2,17 @@
 
 Versions of Crafting Guild. `ws version` prints the current one.
 
+## 2026.12.07
+
+- **OpenCode 2.4.5.** The installed client and the client floor are 2.4.5; `ws doctor` and `ws doctor --parity` pass on it.
+
+- **A live view of what is running.** `ws watch` shows, refreshed every few seconds, each builder, review, merge, chain, background job and preview server with its phase, elapsed time, spend and last activity — plus what is queued behind it and what is waiting on the operator. `--once` prints one frame for scripts; `--serve PORT` renders the same sections as a self-refreshing page.
+- **Two sessions, one workspace, no guessing.** Cold start names the other live sessions (project, title, how long since it last acted), and a session pinned with `WS_PROJECT` can no longer move `state/current` under the others — the write is atomic and locked, the move needs `--force-current`, and the `CONFLICT` line names the pin.
+- **A wake finds the tab that armed it.** Each tab records its own server port, password and session id (`ws sessions --record <pid>`), a wake resolves the caller's own tab before any shared service, and a tab that has closed is sent through a fresh run rather than dropping the message.
+- **What a run costs is what it says it cost.** A result that reports a price keeps that price in the ledger and off the budget; a row the client stored as `$0` is priced from its token classes; a row with no price and no token classes reads unmeasured, never `$0.00`. Every Claude review attempt is recorded with its spend, and `ws review --agent claude` checks `WS_CLAUDE_DAY_CAP` before it starts a client.
+- **A dispatch checks the task it is given.** An entry in `## Commands` that grants nothing stops the dispatch before a worktree is made (`--allow-refused` overrides), a task body that names a command its `## Commands` does not grant gets a warning, and a queue step whose branch is already merged is marked done.
+- **A faster gate for small changes.** The suite's merge gate runs under 180 seconds on the development machine, a light task's timeout is 90 minutes instead of 45, and a branch that changes only test setup gets `teeth: n/a` instead of a toothless verdict.
+
 ## 2026.11.26
 
 Crafting Guild 2 — the 2026.11.26 release.

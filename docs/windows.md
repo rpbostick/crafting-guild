@@ -1,8 +1,8 @@
 # Windows: what it would take
 
 Short answer: **WSL 2 runs the harness almost unchanged today; native Windows needs a platform layer of about eight
-functions across roughly 150 call sites; a rewrite is not worth it.** Every count below is a `grep` over `bin/` and
-`scripts/` at v2.9.4, and you can reproduce each with the command in its row.
+functions across roughly 150 call sites; a rewrite is not worth it.** The counts below were taken with a `grep` over `bin/` and
+`scripts/` at v2.9.4; the Bash row is re-measured at HEAD (`VERSION` 2026.11.26.001), and you can reproduce each with the command in its row.
 
 ## What the harness needs from the operating system
 
@@ -16,7 +16,7 @@ functions across roughly 150 call sites; a rewrite is not worth it.** Every coun
 | Process state | `ps -o stat=` | 4 calls | zombie detection in the suite |
 | Free space | `df -Pk` | 2 files, 4 calls | the disk floor before a download |
 | GNU userland | `date -d`, `stat -c`, `sed -i`, `readlink -f`, `mktemp -d` | 10, 15, 5, 5, 24 files | date arithmetic, permissions, in-place edits, path resolution, scratch trees |
-| Bash 4+ | `mapfile`, `declare -A` | 14 and 12 files | arrays and associative arrays throughout |
+| Bash 4+ | `mapfile`, `declare -A` | 15 and 14 files at HEAD (v2.9.4: 14 and 12) | arrays and associative arrays throughout |
 | Toolchain | git, jq, python3, GNU `timeout`, `rsync`, `shellcheck` | — | `ws doctor` checks all of them and names the fix for each |
 
 Reproduce: `grep -rc -- 'systemd-run' scripts/ bin/` (and the same for each row's left column). The harness states the
@@ -60,7 +60,7 @@ cover, and what would have to be written:
 | Timers | `ws_schedule <time> <cmd…>` | Task Scheduler (`schtasks /create`), plus a wrapper for `--every` | the wake and chain watch |
 | Paths | `ws_path` | `cygpath -u` / `-w` at every boundary; git writes absolute paths into worktree metadata | many |
 
-The helpers are small; the cost is that they sit under ~150 call sites, and the suite (~885 cases) assumes a POSIX
+The helpers are small; the cost is that they sit under ~150 call sites, and the suite assumes a POSIX
 process model: process groups, zombies, `/proc`. Treat the port as a multi-week branch whose end state is the suite
 green on both platforms, not as a week's work.
 

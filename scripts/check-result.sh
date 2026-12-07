@@ -46,15 +46,43 @@ row_state() {  # row_state <worktree-relative .ws-evidence path>: row, no_row, o
 }
 row_note() { printf '%s has no row in .ws-evidence/runs.tsv: run the command through bin/ws-run <label> <command> so the log records its exit code' "$1"; }
 tsv_note() { printf '%s: .ws-evidence/runs.tsv is missing, so nothing shows the command ran: run it through bin/ws-run <label> <command>' "$1"; }
-cost=$(printf '%s' "$res" | jq -r '.total_cost_usd // "?"'); dur=$(printf '%s' "$res" | jq -r '(.duration_ms // 0) / 60000 | floor')
-tok=$(printf '%s' "$res" | jq -r '.usage // {} | "out=\(.output_tokens // 0) cache_read=\(.cache_read_input_tokens // 0)"')
+# The form a cited word names after its citation suffix: the whole word first, so a real file called "x:1" stays
+# itself, then "::test_x", then a line number or list ("a.md:345", "a.md:12-20,24"), then a test id.
+resolve_cited_path() {
+  local p="$1"
+  if [ ! -e "$wt/$p" ] && [ ! -e "$wt/.ws-evidence/$p" ]; then
+    case "$p" in ?*::*) p="${p%%::*}" ;; esac
+  fi
+  if [ ! -e "$wt/$p" ] && [ ! -e "$wt/.ws-evidence/$p" ]; then
+    [[ "$p" =~ ^(.+):[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] && p=${BASH_REMATCH[1]}
+  fi
+  if [ ! -e "$wt/$p" ] && [ ! -e "$wt/.ws-evidence/$p" ]; then
+    [[ "$p" =~ ^(.+):[Tt]est[A-Za-z0-9_]*$ ]] && p=${BASH_REMATCH[1]}
+  fi
+  printf '%s' "$p"
+}
+cost_json=$(python3 -I "$WS/scripts/run_cost.py" --jsonl "$log" --db "$WS_ALLOWANCE_DB" --prices "$WS_ALLOWANCE_PRICES" 2>/dev/null || true)
+cost_value=$(printf '%s' "$cost_json" | jq -r '.value // empty' 2>/dev/null)
+cost_estimate=$(printf '%s' "$cost_json" | jq -r '.estimate // false' 2>/dev/null)
+cost_reason=$(printf '%s' "$cost_json" | jq -r '.reason // empty' 2>/dev/null)
+if [ -z "$cost_value" ]; then cost="?${cost_reason:+ ($cost_reason)}"
+elif [ "$cost_estimate" = true ]; then cost=$(printf '~$%.4f' "$cost_value")
+else cost=$(printf '$%.4f' "$cost_value"); fi
+dur_ms=$(printf '%s' "$res" | jq -r '.duration_ms // empty')
+if [ -n "$dur_ms" ]; then dur="$(awk -v ms="$dur_ms" 'BEGIN { printf "%.0fmin\n", int(ms / 60000) }')"
+else dur='? (unmeasured: no duration)'; fi
+out_tokens=$(printf '%s' "$res" | jq -r '.usage.output_tokens // empty')
+cache_read=$(printf '%s' "$res" | jq -r '.usage.cache_read_input_tokens // empty')
+if [ -n "$out_tokens" ]; then tok="out=$out_tokens"; else tok='out=? (unmeasured: no output tokens)'; fi
+if [ -n "$cache_read" ]; then tok="$tok cache_read=$cache_read"
+else tok="$tok cache_read=? (unmeasured: no cache reads)"; fi
 claude_version=$(sed -n 's/^claude_version=//p' "$RUNS/$name.task.txt" 2>/dev/null | tail -1)
 opencode_version=$(printf '%s' "$res" | jq -r '.opencode_version // empty' 2>/dev/null || true)
 variant=$(printf '%s' "$res" | jq -r '.variant // empty' 2>/dev/null || true)
 so=$(printf '%s' "$res" | jq -c '.structured_output // empty')
 if [ -z "$so" ] || [ "$so" = "null" ]; then
   flag "no structured result: $(printf '%s' "$res" | jq -r '.result // .subtype // "?"' | head -c 200)"
-  echo "cost=\$$cost ${dur}min $tok"; exit 1
+  echo "cost=$cost $dur $tok"; exit 1
 fi
 echo "$(printf '%s' "$so" | jq -r '.status'): $(printf '%s' "$so" | jq -r '.summary' | head -c 200)"
 # A visible change leaves a render: a `UI: yes` task without one does not check out, whatever the result says.
@@ -116,23 +144,52 @@ if [ "$(printf '%s' "$so" | jq 'has("done_when")')" = true ]; then
     if [ "$basis" = inferred ]; then echo "note  $line: inferred, not run ($(printf '%s' "$ev" | head -c 120))"; continue; fi
     # First word of the evidence, without the punctuation of the sentence it opens (".ws-evidence/a.log: 192");
     # a bare file name ("a.log") is looked up in .ws-evidence/ too.
-    path=${ev%% *}; path=${path//\`/}; while [[ "$path" == *[,:\;.\)] ]]; do path=${path%?}; done
-    # A cited line ("reports/a.md:345", "a.md:12-20", "a.md:11,13,16") names the file before the colon,
-    # unless the word already names a file: a real file called "x:1" stays itself.
-    # A test id ("file.py::test_x", "file.py:test_x") names the file before the suffix, as a line number does
-    # ("file.py:123"). The full word is tried first; a stripped name that is still missing flags below.
-    if [ ! -e "$wt/$path" ] && [ ! -e "$wt/.ws-evidence/$path" ]; then
-      case "$path" in ?*::*) path="${path%%::*}" ;; esac
+    path=${ev%% *}; path=${path//\`/}
+    # A cited line ("reports/a.md:345", "a.md:12-20", "a.md:11,13,16") names the file before the colon, unless
+    # the word already names a file. A test id ("file.py::test_x", "file.py:test_x") names the file before the
+    # suffix, as a line number does. A path followed by the punctuation of prose ("x.log's", "x.log,") names the
+    # file up to that punctuation. Strip one trailing mark at a time and resolve the citation suffix again on each
+    # stripped form, so "a.md:12,14." and ".log:93," resolve to the file; take the first form that exists. A word
+    # with no file behind it keeps its resolved form for the flag, which tests the fully punctuation-stripped form,
+    # so a missing "t.log:" or "x.log," is still flagged instead of read as a bare name that names no evidence path.
+    cited=$(resolve_cited_path "$path")
+    if [ -e "$wt/$cited" ] || [ -e "$wt/.ws-evidence/$cited" ]; then
+      path=$cited; check=$path
+    else
+      # The resolved word is what the flag names, as a missing ":line" citation has always been reported by the
+      # file it names rather than the whole word; the stripped word decides whether it names an evidence path.
+      base=$cited; found=0
+      form=$path
+      curly=$(printf '\342\200\231')
+      while :; do
+        case "$form" in
+          *\'s) next=${form%\'s} ;;
+          *"$curly"s) next=${form%"$curly"s} ;;
+          *\') next=${form%\'} ;;
+          *"$curly") next=${form%"$curly"} ;;
+          *,) next=${form%,} ;;
+          *\;) next=${form%;} ;;
+          *:) next=${form%:} ;;
+          *\)) next=${form%)} ;;
+          *.) next=${form%.} ;;
+          *\") next=${form%\"} ;;
+          *) break ;;
+        esac
+        [ "$next" = "$form" ] && break
+        form=$next
+        cited=$(resolve_cited_path "$form")
+        if [ -e "$wt/$cited" ] || [ -e "$wt/.ws-evidence/$cited" ]; then path=$cited; found=1; break; fi
+      done
+      if [ "$found" = 1 ]; then
+        check=$path
+      else
+        path=$base
+        check=$(resolve_cited_path "$form")
+      fi
     fi
-    if [ ! -e "$wt/$path" ] && [ ! -e "$wt/.ws-evidence/$path" ]; then
-      [[ "$path" =~ ^(.+):[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] && path=${BASH_REMATCH[1]}
-    fi
-    if [ ! -e "$wt/$path" ] && [ ! -e "$wt/.ws-evidence/$path" ]; then
-      [[ "$path" =~ ^(.+):[Tt]est[A-Za-z0-9_]*$ ]] && path=${BASH_REMATCH[1]}
-    fi
-    if [[ "$path" == */* || "$path" == *.log || "$path" == *.png || "$path" == *.txt ]] && [[ "$path" != http* ]] && [ ! -e "$wt/$path" ] && [ ! -e "$wt/.ws-evidence/$path" ] && ! git -C "$wt" cat-file -e "${path}^{commit}" 2>/dev/null; then
+    if [[ "$check" == */* || "$check" == *.log || "$check" == *.png || "$check" == *.txt ]] && [[ "$check" != http* ]] && [ ! -e "$wt/$check" ] && [ ! -e "$wt/.ws-evidence/$check" ] && ! git -C "$wt" cat-file -e "${check}^{commit}" 2>/dev/null; then
       flag "$line: evidence $path is not in the worktree"
-    elif rel=$(evidence_log "$path"); then
+    elif rel=$(evidence_log "$check"); then
       # The same runner rule as the test log: a hand-written evidence file carries no recorded exit code, and a
       # missing runs.tsv means no command was recorded at all.
       case "$(row_state "$rel")" in
@@ -164,5 +221,5 @@ nweb=$(printf '%s' "$so" | jq '.web_requests // [] | length')
 printf '%s' "$so" | jq -r '.web_requests // [] | to_entries[] | .value as $r
   | "web   request \(.key + 1): \(if ($r.url // "") != "" then $r.url else "search: \($r.query // "(no url or query)")" end); why: \($r.why // ""); needed: \($r.needed // "")"
   | gsub("[\t\n]"; " ") | .[0:400]'
-echo "cost=\$$cost ${dur}min $tok tip=$(git -C "$wt" rev-parse --short HEAD)${claude_version:+ claude=$claude_version}${opencode_version:+ opencode=$opencode_version}${variant:+ variant=$variant}"
+echo "cost=$cost $dur $tok tip=$(git -C "$wt" rev-parse --short HEAD)${claude_version:+ claude=$claude_version}${opencode_version:+ opencode=$opencode_version}${variant:+ variant=$variant}"
 [ "$problems" -eq 0 ]
