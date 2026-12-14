@@ -30,19 +30,25 @@ BASE_RUNS_COLS = ["run", "task", "arm", "trial", "base", "state", "tests", "dw_m
 # review's verdict. They are appended so every earlier column keeps its meaning; an old row reads them as empty.
 RESEARCH_COLS = ["sourced_claims", "claims_total", "rates_with_denominator", "rate_claims",
                  "arith_reproduced", "arith_rows", "arith_mismatches", "doc_verdict", "research_na"]
-RUNS_COLS = BASE_RUNS_COLS + RESEARCH_COLS
+# Calls is appended after every earlier column, so a row written before it is a prefix of the new header and keeps
+# reading; a row without the column reads calls as empty, never as 0.
+RUNS_COLS = BASE_RUNS_COLS + RESEARCH_COLS + ["calls"]
 # Rows written before teeth existed lack the last base column; they read as empty, not as an error. Rows written
 # before the research columns lack all of those, and still read.
 LEGACY_RUNS_COLS = BASE_RUNS_COLS[:-1]
+# Rows written before calls lack the last run column.
+PRE_CALLS_RUNS_COLS = RUNS_COLS[:-1]
 # Done-when as check-result graded it. Deliberate: a bench's runs.tsv does not carry these, since a running bench and
 # the rows already written must stay readable; the report reads each run's result.txt, and a recorded.tsv, which every
 # report rewrites from scratch, keeps them for first runs whose result.txt has another name.
 DW_COUNT_KEYS = ["dw_claimed", "dw_confirmed", "dw_inferred"]
-RECORDED_COLS = RUNS_COLS + DW_COUNT_KEYS
+# calls follows the done-when counts here, so an older recorded row with no calls stays a prefix of this header.
+RECORDED_COLS = BASE_RUNS_COLS + RESEARCH_COLS + DW_COUNT_KEYS + ["calls"]
 # A run makes at least one model call, so a zero here is a measure the log did not give (OpenCode rows from before
 # step_finish was read), not a real count.
 TELEMETRY_KEYS = ("turns", "peak_context", "mean_context")
-METRIC_KEYS = ["turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied"]
+METRIC_KEYS = ["turns", "peak_context", "mean_context", "output_tokens", "cache_reads", "cost", "minutes", "denied",
+               "calls"]
 # Why a measure is absent, printed beside its ? marker. A measured 0 is a value, not an absent measure.
 METRIC_REASONS = {
     "turns": "no model turns",
@@ -53,14 +59,16 @@ METRIC_REASONS = {
     "cost": "no cost on this row",
     "minutes": "no duration",
     "denied": "no result event",
+    "calls": "no calls recorded",
 }
 MISSING = "?"
-# arms.tsv rows: label, spec, resolved ref, then agent, model, temp, top_p and effort. Rows written before arms had
-# an agent hold only the first three and ran Claude on dispatch's default model; rows from before sampling hold five;
-# rows from before effort hold seven.
-ARMS_COLS = ["label", "spec", "resolved", "agent", "model", "temp", "top_p", "effort"]
+# arms.tsv rows: label, spec, resolved ref, then agent, model, temp, top_p, effort and steps. Rows written before arms
+# had an agent hold only the first three and ran Claude on dispatch's default model; rows from before sampling hold
+# five; rows from before effort hold seven; rows from before the step cap hold eight.
+ARMS_COLS = ["label", "spec", "resolved", "agent", "model", "temp", "top_p", "effort", "steps"]
 LEGACY_ARMS_COLS = ["label", "spec", "resolved", "agent", "model"]
 SAMPLING_ARMS_COLS = ["label", "spec", "resolved", "agent", "model", "temp", "top_p"]
+EFFORT_ARMS_COLS = ["label", "spec", "resolved", "agent", "model", "temp", "top_p", "effort"]
 RECORDED = "recorded"
 UNREVIEWED = "unreviewed"
 # A replay whose saved patch no longer applies could not be judged: recorded so the gap is visible, but not a
@@ -87,13 +95,15 @@ def read_tsv(path, cols):
         return []
     header = lines[0].split("\t")
     if header != cols:
-        if cols == RUNS_COLS and header in (LEGACY_RUNS_COLS, BASE_RUNS_COLS):
-            header = list(cols)  # old rows have no teeth or research score; zip fills them empty
+        if cols == RUNS_COLS and header in (LEGACY_RUNS_COLS, BASE_RUNS_COLS, PRE_CALLS_RUNS_COLS):
+            header = list(cols)  # old rows have no teeth, research score or calls; zip fills them empty
         elif cols == RECORDED_COLS and header in (LEGACY_RUNS_COLS + DW_COUNT_KEYS,
-                                                  BASE_RUNS_COLS + DW_COUNT_KEYS, RUNS_COLS):
-            header = list(cols)  # old recorded rows lack teeth and/or the research score; zip fills them empty
-        elif cols == ARMS_COLS and header in (LEGACY_ARMS_COLS, SAMPLING_ARMS_COLS):
-            header = list(cols)  # old rows have no sampling or effort; zip fills them empty
+                                                  BASE_RUNS_COLS + DW_COUNT_KEYS,
+                                                  PRE_CALLS_RUNS_COLS + DW_COUNT_KEYS,
+                                                  PRE_CALLS_RUNS_COLS):
+            header = list(cols)  # old recorded rows lack teeth, the research score or calls; zip fills them empty
+        elif cols == ARMS_COLS and header in (LEGACY_ARMS_COLS, SAMPLING_ARMS_COLS, EFFORT_ARMS_COLS):
+            header = list(cols)  # old rows have no sampling, effort or steps; zip fills them empty
         else:
             sys.exit(f"bench: {path} has columns {header}, expected {cols}")
     return [dict(zip(cols, line.split("\t") + [""] * (len(cols) - len(line.split("\t"))))) for line in lines[1:] if line]
@@ -855,14 +865,15 @@ def spread_text(values, missing=MISSING):
 
 
 def read_arms(path):
-    """label -> (agent, model, temp, top_p, effort) from an arms.tsv. Old rows lack the last fields; an empty agent or
-    model is what dispatch chose (WS_AGENT, then WS_MODEL or the corpus flags), shown as "default"."""
+    """label -> (agent, model, temp, top_p, effort, steps) from an arms.tsv. Old rows lack the last fields; an empty
+    agent or model is what dispatch chose (WS_AGENT, then WS_MODEL or the corpus flags), shown as "default"."""
     info = {}
     if os.path.exists(path):
         for line in open(path).read().splitlines():
             fields = line.split("\t") + [""] * len(ARMS_COLS)
             if fields[0] and fields[0] != "label":
-                info[fields[0]] = (fields[3] or "default", fields[4] or "default", fields[5], fields[6], fields[7])
+                info[fields[0]] = (fields[3] or "default", fields[4] or "default", fields[5], fields[6], fields[7],
+                                   fields[8])
     return info
 
 
@@ -940,12 +951,13 @@ def report(title, rows, baseline, arm_info):
     if not arms:
         print("no finished runs")
         return
-    default_arm = ("default", "default", "", "", "")
+    default_arm = ("default", "default", "", "", "", "")
     agent_of = {a: arm_info.get(a, default_arm)[0] for a in arms}
     model_of = {a: arm_info.get(a, default_arm)[1] for a in arms}
     temp_of = {a: arm_info.get(a, default_arm)[2] for a in arms}
     top_p_of = {a: arm_info.get(a, default_arm)[3] for a in arms}
     effort_of = {a: arm_info.get(a, default_arm)[4] for a in arms}
+    steps_of = {a: arm_info.get(a, default_arm)[5] for a in arms}
     tilde = any(str(r.get("cost", "")).startswith("~") for r in done)
     print("cost $ is as each agent reports it"
           + ("; OpenCode's step costs are OpenCode Go's notional per-token prices, not what the subscription charges"
@@ -978,7 +990,8 @@ def report(title, rows, baseline, arm_info):
              if n < SMALL_N else ""))
     width = max(12, *(len(text) + 2 for a in arms for text in (a, agent_of[a], model_of[a])))
     head = lambda label: print(f"  {label:<22}" + "".join(f"{a:>{width}}" for a in arms))
-    line = lambda label, values: print(f"  {label:<22}" + "".join(f"{v:>{width}}" for v in values))
+    line = lambda label, values: print(f"  {label:<22}" + "".join(
+        f"{v:>{width}}" if len(str(v)) <= width else f" {v}" for v in values))
     print("quality (done-when confirmed: check-result found the cited evidence, or the item named no file to check; "
           "inferred: met with nothing run)")
     head("")
@@ -990,6 +1003,8 @@ def report(title, rows, baseline, arm_info):
         line("top_p", [top_p_of[a] or "-" for a in arms])
     if any(effort_of.values()):
         line("effort", [effort_of[a] or "-" for a in arms])
+    if any(steps_of.values()):
+        line("steps", [steps_of[a] or "-" for a in arms])
     line("tests passed", [fmt(arm_rate(by_arm[a], "tests passed"), "%") for a in arms])
     line("done-when claimed", [fmt(claimed_rate(by_arm[a]), "%", "n/a") for a in arms])
     line("done-when confirmed", [fmt(done_when_rate(by_arm[a], "dw_confirmed"), "%", "n/a") for a in arms])
@@ -1009,10 +1024,26 @@ def report(title, rows, baseline, arm_info):
     absent = []
     for key, label, kind in (("turns", "turns", ""), ("peak_context", "peak context", ""), ("mean_context", "mean context", ""),
                              ("output_tokens", "output tokens", ""), ("cache_reads", "cache reads", ""),
-                             ("cost", "cost $", "$"), ("minutes", "minutes", ""), ("denied", "denied calls", "")):
+                             ("cost", "cost $", "$"), ("minutes", "minutes", ""), ("denied", "denied calls", ""),
+                             ("calls", "calls", "")):
         line(label, [fmt(mean(measure(r, key) for r in by_arm[a]), kind) for a in arms])
         if any(any(measure(r, key) is None for r in by_arm[a]) for a in arms):
             absent.append(f"{label} ({METRIC_REASONS[key]})")
+    # One decimal: the same measure the 8-field bench reads as calls per merged branch. The denominator is every
+    # merged run, not only those carrying a count: a mixed arm must not print its new subset's average as if the old
+    # merges had no calls, so any merge without one turns the cell into its own count.
+    calls_merge = []
+    for arm in arms:
+        merged = [r for r in by_arm[arm] if r["verdict"] == "merge"]
+        recorded = [measure(r, "calls") for r in merged]
+        without = sum(1 for value in recorded if value is None)
+        if not merged:
+            calls_merge.append("n/a (no merged run)")
+        elif without:
+            calls_merge.append(f"n/a ({without} merged runs without a count)")
+        else:
+            calls_merge.append(f"{mean(recorded):.1f}")
+    line("calls/merge", calls_merge)
     if any(arm_rate(by_arm[a], "merge verdicts") is None for a in arms):
         absent.append("merge verdicts (no reviewed run)")
     if any(arm_rate(by_arm[a], "tests passed") is None for a in arms):

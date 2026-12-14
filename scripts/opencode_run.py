@@ -4,6 +4,7 @@
 config   [--temperature T] [--top-p P] <tool>... [--deny <tool>]...
                                        the OpenCode config a builder runs under, from dispatch's Claude-style grants;
                                        T and P set the sampling of OpenCode's build agent (the one `opencode run` uses)
+private-denies                         the Bash(...) private-path rules dispatch appends to its deny list, one per line
 config   --read-only [--no-shell] [--directory <path>]...
                                        the OpenCode config a review runs under: reads allowed, everything else denied;
                                        <path> is a directory the review reads as an external directory, and may be
@@ -11,14 +12,16 @@ config   --read-only [--no-shell] [--directory <path>]...
                                        no interpreter and no way to open a socket
 variants <provider/model>              the model's variant names from `opencode models <provider> --verbose`, one
                                        per line; exit 1 when the model is absent, 2 when the listing cannot be read
-watch    <log> <budget> <pid>          stop <pid> once the step costs in <log> pass <budget> dollars
+watch    <log> <budget> <pid> [max]    stop <pid> once the step costs in <log> pass <budget> dollars, or when the
+                                       log holds <max> step_finish records (0 = off); whichever the log passes first
 check    <log> <schema>                exit 0 when the last text part is a valid result; else print the errors
 over     <log> <budget>                exit 0 when the step costs in <log> are past <budget>
 session  <log>                         the session ID the log's events carry
-result   <log> <schema> <budget> <duration_ms> [--plain] [--client-exit N] [--refused <reason>]
+result   <log> <schema> <budget> <duration_ms> [--plain] [--client-exit N] [--max-steps N] [--refused <reason>]
                                        the Claude-shaped result line scripts/lib.sh result_json finds; --plain reports
                                        no structured output, since a plain run's reply is never validated, and
-                                       --client-exit records the client's own exit status
+                                       --client-exit records the client's own exit status; --max-steps names a step
+                                       cap stop when the watcher's marker is absent
 events-denials <events>                JSON array of denied permissions the run-events plugin recorded
 limit    <events>                      print "<message>\t<reset epoch>" for a run that stopped on a provider
                                        limit, exit 0; exit 1 when the last retry or error is not a limit
@@ -82,6 +85,34 @@ READONLY_FIXED2 = {"read": "allow", "grep": "allow", "glob": "allow", "list": "a
                    "edit": "deny", "webfetch": "deny", "websearch": "deny",
                    "lsp": "deny", "todoread": "deny", "todowrite": "deny", "subagent": "deny", "skill": "deny",
                    "question": "deny", "doom_loop": "deny", "external_directory": "deny", "codesearch": "deny"}
+# Private paths a builder must not read, by class rather than by one machine's home spelling: an SSH or AWS key,
+# an npm or OpenCode credential, an environment file or a certificate. Each row is the read tool's resource glob and
+# the text a granted shell command must name; both layers are derived from this one list, so the client's permission
+# map and the deny file that bin/ws-run and the deny guard read cannot drift. Deliberate: the installed 2.4.5 client
+# honoured a `**/` glob for `read` (`.ws-evidence/probe-actions.log`).
+PRIVATE_CLASSES = (
+    ("**/.env", ".env"),
+    ("**/.env.*", ".env"),
+    ("**/.ssh", ".ssh"),
+    ("**/.ssh/**", ".ssh"),
+    ("**/.aws", ".aws"),
+    ("**/.aws/**", ".aws"),
+    ("**/.config/opencode", ".config/opencode"),
+    ("**/.config/opencode/**", ".config/opencode"),
+    ("**/.npmrc", ".npmrc"),
+    ("**/*.pem", ".pem"),
+    ("**/id_*", "id_"),
+)
+PRIVATE_PATHS = tuple(resource for resource, _ in PRIVATE_CLASSES)
+# Only `read` takes a path its permission rule matches. The 2.4.5 probe passed the private directory as the `grep`
+# and `glob` path and each returned the file (grep its contents, glob its name), so a path deny is not enforced for
+# them; the client offers no `list` tool. Deliberate: the generated array carries only the rule the client enforces,
+# and docs/tool-calls.md names the other tools as not covered rather than claiming a deny.
+PRIVATE_PATH_ACTIONS = ("read",)
+# A shell rule is matched against the command text, so each class becomes a substring glob after the command name:
+# `cat *.env*` covers `cat .env`, `cat ../.env` and `cat /home/<user>/.env`.
+PRIVATE_SHELL_PATHS = tuple(dict.fromkeys(f"*{text}*" for _, text in PRIVATE_CLASSES))
+PRIVATE_SHELL_COMMANDS = ("cat", "sed", "grep", "find", "head", "tail", "less", "strings", "base64")
 KNOWN = {"type", "enum", "properties", "required", "items", "description", "additionalProperties", "anyOf"}
 DENIAL = re.compile(r"permission|prevents you from using|rejected", re.I)
 # The wrapper beside this file; the generated config names it as OpenCode's shell when WS_SANDBOX is bwrap.
@@ -105,11 +136,19 @@ def sampling_value(flag, value, low, high, low_open=False):
     return number
 
 
-def permission_rules(fixed, shell, edit, webfetch, websearch, external=None):
+def private_shell_denies():
+    """The Bash(...) rules for the granted shell commands, from the same class lists as the file-tool rules."""
+    return [f"Bash({command} {path})"
+            for command in PRIVATE_SHELL_COMMANDS
+            for path in PRIVATE_SHELL_PATHS]
+
+
+def permission_rules(fixed, shell, edit, webfetch, websearch, external=None, paths=None):
     """The 2.x ordered permissions array: {action, resource, effect}, the last matching rule wins.
 
     The catch-all deny comes first, then the fixed per-tool rules, then the shell allow/deny patterns in the order the
-    1.x config used, then the edit and web rules. An `external` map appends after the fixed external_directory deny.
+    1.x config used, then the edit and web rules. An `external` map appends after the fixed external_directory deny;
+    `paths` appends the private-path denials for `PRIVATE_PATH_ACTIONS` last, after every allow for those actions.
     """
     rules = [{"action": "*", "resource": "*", "effect": "deny"}]
     for action, effect in fixed.items():
@@ -124,6 +163,9 @@ def permission_rules(fixed, shell, edit, webfetch, websearch, external=None):
     rules.append({"action": "websearch", "resource": "*", "effect": websearch})
     for resource, effect in (external or {}).items():
         rules.append({"action": "external_directory", "resource": resource, "effect": effect})
+    for path in (paths or ()):
+        for action in PRIVATE_PATH_ACTIONS:
+            rules.append({"action": action, "resource": path, "effect": "deny"})
     return rules
 
 
@@ -138,7 +180,9 @@ def build_config(tools, deny, temperature=None, top_p=None, line=1):
         pattern = bash_pattern(tool)
         if pattern is not None:
             bash[pattern] = "allow"
-    for denied in deny:
+    # A dispatch passes the private-path rules in its deny list already; adding them here too keeps a direct
+    # `config` call self-contained, since a duplicate key changes nothing.
+    for denied in list(deny) + private_shell_denies():
         pattern = bash_pattern(denied)
         if pattern is None:
             sys.exit(f"opencode_run: deny entry {denied!r} is not Bash(<pattern>)")
@@ -155,9 +199,11 @@ def build_config(tools, deny, temperature=None, top_p=None, line=1):
     fixed["subagent" if line == 2 else "task"] = "allow" if "Task" in tools else "deny"
     if line == 2:
         cfg = {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False,
-               "permissions": permission_rules(fixed, bash, edit, webfetch, websearch)}
+               "permissions": permission_rules(fixed, bash, edit, webfetch, websearch, paths=PRIVATE_PATHS)}
     else:
         perm = {"*": "deny", **fixed, "bash": bash, "edit": edit, "webfetch": webfetch, "websearch": websearch}
+        # Deliberate: only the installed 2.x line was probed for a per-path read rule, so the file-tool map is
+        # emitted there; the 1.x object keeps plain allows, and its shell map still carries the same path rules.
         bad = [key for key, value in perm.items() if value not in ("allow", "deny") and not isinstance(value, dict)]
         bad += [f"bash {key}" for key, value in bash.items() if value not in ("allow", "deny")]
         if bad:
@@ -212,10 +258,10 @@ def build_readonly_config(directories=None, line=1, shell=True):
     return {"$schema": "https://opencode.ai/config.json", "share": "disabled", "autoupdate": False, "permission": perm}
 
 
-def events(log):
-    """The JSON events of an OpenCode log; other lines (stderr, notes) are skipped."""
+def numbered_events(log):
+    """The JSON events of an OpenCode log with their 1-based line numbers; other lines (stderr, notes) are skipped."""
     with open(log, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
+        for number, line in enumerate(fh, 1):
             line = line.strip()
             if not line.startswith("{"):
                 continue
@@ -224,12 +270,18 @@ def events(log):
             except json.JSONDecodeError:
                 continue
             if isinstance(ev, dict) and ev.get("type") != "result":
-                yield ev
+                yield number, ev
+
+
+def events(log):
+    """The JSON events of an OpenCode log; other lines (stderr, notes) are skipped."""
+    for _, ev in numbered_events(log):
+        yield ev
 
 
 def totals(log):
     cost = out = cache = 0
-    for ev in events(log):
+    for number, ev in numbered_events(log):
         if ev.get("type") == "step_finish":
             part = ev["part"]
             # A forced turn that timed out has no number to add; its line says so with cost_unknown. Any other
@@ -239,7 +291,7 @@ def totals(log):
             elif isinstance(part.get("cost"), (int, float)):
                 cost += part["cost"]
             else:
-                raise ValueError(f"step_finish has no numeric cost: {json.dumps(part)[:300]}")
+                raise ValueError(f"step_finish has no numeric cost on line {number}: {json.dumps(part)[:300]}")
             tok = part.get("tokens", {})
             out += tok.get("output", 0)
             cache += tok.get("cache", {}).get("read", 0)
@@ -249,6 +301,61 @@ def totals(log):
 def cost_unknown(log):
     """True when a step_finish could not name its cost, so a total of the numbers would understate the spend."""
     return any(ev.get("type") == "step_finish" and (ev.get("part") or {}).get("cost_unknown") for ev in events(log))
+
+
+def step_count(log):
+    return sum(1 for ev in events(log) if ev.get("type") == "step_finish")
+
+
+def first_stop(log, budget, max_steps):
+    """Which limit the event stream passed first: "budget" or "steps", read in record order.
+
+    A watcher polls, so by the time it looks both limits can be true. Reading the steps in order names the one that
+    fired first rather than the one the poll noticed first; a step that crosses both reports the budget.
+    """
+    budget, max_steps = float(budget), int(max_steps)
+    cost = 0
+    steps = 0
+    for ev in events(log):
+        if ev.get("type") != "step_finish":
+            continue
+        part = ev["part"]
+        steps += 1
+        if part.get("cost_unknown"):
+            pass
+        elif isinstance(part.get("cost"), (int, float)):
+            cost += part["cost"]
+        else:
+            raise ValueError(f"step_finish has no numeric cost: {json.dumps(part)[:300]}")
+        if cost > budget:
+            return "budget"
+        if max_steps > 0 and steps >= max_steps:
+            return "steps"
+    return None
+
+
+def stop_file(log):
+    return log + ".stop"
+
+
+def write_stop(log, reason, max_steps=0):
+    """Tell result() which limit stopped the run, through a file replaced whole so a reader never sees half of it."""
+    path = stop_file(log)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"reason": reason, "limit": int(max_steps)}, fh, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def stop_marker(log):
+    try:
+        with open(stop_file(log), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict) or data.get("reason") not in ("budget", "steps", "broken"):
+        raise ValueError(f"{stop_file(log)} is not a stop marker: {json.dumps(data)[:200]}")
+    return data
 
 
 def last_text(log):
@@ -585,20 +692,43 @@ def kill_group(pgid, sig):
         pass
 
 
-def watch(log, budget, pid):
-    """Stop the run's process group, not just its leader: a wrapper's child would otherwise keep running."""
-    budget, pid = float(budget), int(pid)
+def watch(log, budget, pid, max_steps=0):
+    """Stop the run's process group, not just its leader: a wrapper's child would otherwise keep running.
+
+    The budget and the step cap are independent; first_stop names whichever the log passed first. A partial last line
+    is not an event yet, so events() skips it and the next poll counts it once the client has finished writing it.
+    """
+    budget, pid, max_steps = float(budget), int(pid), int(max_steps)
     while alive(pid):
-        if os.path.exists(log) and totals(log)[0] > budget:
-            print(f"opencode_run: step costs passed the ${budget} budget; stopping pid {pid}", file=sys.stderr)
-            kill_group(pid, signal.SIGTERM)
-            for _ in range(50):
-                if not alive(pid):
-                    kill_group(pid, signal.SIGKILL)
-                    return
-                time.sleep(0.1)
-            kill_group(pid, signal.SIGKILL)
-            return
+        if os.path.exists(log):
+            try:
+                reason = first_stop(log, budget, max_steps)
+            except ValueError as exc:
+                print(f"opencode_run: {exc}; stopping pid {pid}", file=sys.stderr)
+                write_stop(log, "broken", max_steps)
+                reason = None
+                kill_group(pid, signal.SIGTERM)
+                for _ in range(50):
+                    if not alive(pid):
+                        kill_group(pid, signal.SIGKILL)
+                        return
+                    time.sleep(0.1)
+                kill_group(pid, signal.SIGKILL)
+                return
+            if reason == "budget":
+                print(f"opencode_run: step costs passed the ${budget} budget; stopping pid {pid}", file=sys.stderr)
+            elif reason == "steps":
+                print(f"opencode_run: the {max_steps}-step cap was reached; stopping pid {pid}", file=sys.stderr)
+            if reason:
+                write_stop(log, reason, max_steps)
+                kill_group(pid, signal.SIGTERM)
+                for _ in range(50):
+                    if not alive(pid):
+                        kill_group(pid, signal.SIGKILL)
+                        return
+                    time.sleep(0.1)
+                kill_group(pid, signal.SIGKILL)
+                return
         time.sleep(0.2)
 
 
@@ -613,11 +743,17 @@ def end_log_line(log):
             print()
 
 
-def result(log, schema_path, budget, duration_ms, refused=None, plain=False, client_exit=None):
+def result(log, schema_path, budget, duration_ms, refused=None, plain=False, client_exit=None, max_steps=0):
     """The Claude-shaped result line. `plain` skips the schema check: a plain run answers no contract, so its reply is
     never validated and no structured output is reported. `client_exit` is the client's own exit status, which tells a
-    plain run that finished from one that stopped."""
-    cost, out, cache = totals(log)
+    plain run that finished from one that stopped. `max_steps` names a step stop when the watcher's marker is absent."""
+    try:
+        cost, out, cache = totals(log)
+    except ValueError as exc:
+        # A broken log has no measures to report: name the record and exit non-zero rather than print a result that
+        # reads like a finished run with a zero cost.
+        print(f"opencode_run: stopped: {exc}", file=sys.stderr)
+        return 1
     text = last_text(log)
     so = None
     if refused is None:
@@ -626,8 +762,21 @@ def result(log, schema_path, budget, duration_ms, refused=None, plain=False, cli
             text = last_unparsed(log)
         if not plain:
             so, _ = checked(log, schema_path)
-        if cost > float(budget):
+        stop = stop_marker(log)
+        reason = None
+        if stop is not None:
+            # The watcher's marker says which limit it saw first; cost alone cannot, since both can be true by then.
+            # A "broken" marker cannot get here: first_stop raises on a step_finish with no numeric cost, and
+            # totals() above has already returned non-zero for the same record.
+            if stop["reason"] == "steps":
+                reason = f"stopped: OpenCode reached the {stop.get('limit', max_steps)}-step cap"
+            elif stop["reason"] == "budget":
+                reason = f"stopped: OpenCode steps cost ${cost:.4f}, over the ${budget} budget"
+        elif cost > float(budget):
             reason = f"stopped: OpenCode steps cost ${cost:.4f}, over the ${budget} budget"
+        elif max_steps > 0 and step_count(log) >= max_steps:
+            reason = f"stopped: OpenCode reached the {max_steps}-step cap"
+        if reason is not None:
             if so is None:
                 if plain:
                     # Nothing grades a plain answer, so the stop itself is the only thing to report in the result text.
@@ -1430,7 +1579,10 @@ def variants(spec):
 
 def main(argv):
     cmd, args = argv[0], argv[1:]
-    if cmd == "config":
+    if cmd == "private-denies":
+        # dispatch appends these Bash(...) rules to its deny list, the file bin/ws-run and the deny guards read.
+        print("\n".join(private_shell_denies()))
+    elif cmd == "config":
         args = list(args)
         line = 1
         if "--line" in args:
@@ -1507,7 +1659,19 @@ def main(argv):
             except ValueError:
                 sys.exit(f"opencode_run: --client-exit takes an integer, not {args[at + 1]!r}")
             del args[at:at + 2]
-        result(*args[:4], refused=refused, plain=plain, client_exit=client_exit)
+        max_steps = 0
+        if "--max-steps" in args:
+            at = args.index("--max-steps")
+            if at + 1 >= len(args):
+                sys.exit("opencode_run: --max-steps needs a value")
+            try:
+                max_steps = int(args[at + 1])
+            except ValueError:
+                sys.exit(f"opencode_run: --max-steps takes a whole number, not {args[at + 1]!r}")
+            if max_steps < 0:
+                sys.exit(f"opencode_run: --max-steps takes a whole number, not {args[at + 1]!r}")
+            del args[at:at + 2]
+        return result(*args[:4], refused=refused, plain=plain, client_exit=client_exit, max_steps=max_steps)
     elif cmd == "events-denials":
         print(json.dumps(event_denials(args[0])))
     elif cmd == "limit":

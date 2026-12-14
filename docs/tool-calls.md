@@ -39,9 +39,9 @@ A grant in the "grant file" form is the pattern without the `Bash(...)` wrapper 
 
 | Role | What it gets | Where |
 |---|---|---|
-| builder | 76 entries: `Read`, `Grep`, `Glob`, `Edit(./**)` and 72 `Bash(...)` patterns, plus the project's test command, `EXTRA_TOOLS`, `--allow`, `bin/ws-run`, and the grants the task's `## Commands` derives | the `TOOLS` array in `scripts/dispatch.sh` and its `EXTRA_TOOLS`, `--allow` and `bin/ws-run` appends below it |
+| builder | 77 entries: `Read`, `Grep`, `Glob`, `Edit(./**)` and 73 `Bash(...)` patterns, plus the project's test command, `EXTRA_TOOLS`, `--allow`, `bin/ws-run`, and the grants the task's `## Commands` derives | the `TOOLS` array in `scripts/dispatch.sh` and its `EXTRA_TOOLS`, `--allow` and `bin/ws-run` appends below it |
 | builder, `--research` | the same grants plus `WebFetch`/`webfetch`, `WebSearch`/`websearch` and `Task`/`subagent`, and `Bash(.ws-evidence/tools/research-fetch.py *)`, `Bash(.ws-evidence/tools/research-claims.py *)` and `Bash(.ws-evidence/tools/research-quality.py *)`, the copies dispatch puts in the worktree's `.ws-evidence/tools/`; a task whose text names "web fetch" or "web search" gets `WebFetch`/`WebSearch` without the flag, but never `Task` or the three scripts; no shell web client is added, so `curl` and `wget` stay ungranted | the `--research` block and the text-trigger grep below the `## Commands` derivation in `scripts/dispatch.sh`, and the `Task` value in `build_config`, `scripts/opencode_run.py` |
-| builder, refused | 614 deny patterns: 44 written out in the list, and 570 built by the interpreter loop (three per code option and two per bundle that carries one, so 285 rules, each written direct and with a `*/` path) | the `DENY` array in `scripts/dispatch.sh` and the `interpreter_deny` loop below it |
+| builder, refused | 677 deny patterns: 44 written out in the list, 570 built by the interpreter loop (three per code option and two per bundle that carries one, so 285 rules, each written direct and with a `*/` path), and 63 private-path rules for the granted shell commands | the `DENY` array in `scripts/dispatch.sh`, the `interpreter_deny` loop below it, and the `private-denies` output from `scripts/opencode_run.py` appended after both |
 | reviewer | 17 tool rules on 1.x (`READONLY_FIXED`: four read tools allowed; edit, write, web, task, skill, question and the rest denied) and 16 on 2.x (`READONLY_FIXED2`: `subagent` in place of `task`, and no `write` rule), with ten shell patterns and three denials among them | `READONLY_FIXED`, `READONLY_BASH` and `READONLY_FIXED2` in `scripts/opencode_run.py`, built by `run_pass` in `scripts/review.sh` |
 | reviewer, Claude | `--restricted`, a read-only tool set of its own | the Claude branch of `run_pass` in `scripts/review.sh` |
 | orchestrator | a shell allowed by default with ten destructive forms asking first; `external_directory` with one `ask` and an allow per registered project checkout and each of its worktrees, plus `/tmp`; edits denied on the memory directory; the `task` tool denied; the browser MCP | the `bash_rules` loop, the `external` and `edit_rules` blocks and `browser_mcp` in `scripts/opencode-perms.sh`, loaded by the `oc` case in `bin/ws` |
@@ -57,7 +57,7 @@ A wake-delivered orchestrator turn is a case where the `question` tool works. On
 `POST <url>/api/session/<id>/prompt` (JSON `{"text": …}`, Basic auth `opencode:<password>`), so the server runs the turn
 with the tab's TUI attached and a `question` call renders in it. A 2.x fire uses the session API only while the tab that
 armed it is still open (WS_WAKE_SEND forces either send); a tab that has closed — by a dead record or by a clean exit that removed its records — sends
-through `opencode run`, whose turn cannot ask. A shell that is not a tab (a plain `opencode` TUI, cron) has no identity of its own, so the API send stays unless a tab record naming the session shows it dead. A tab on its own private server (the default) exports the identity and the cold-start plugin records `tabs/<pid>.session`, so a wake after it closes — by a dead record or by a clean exit that removed its records — takes the run send; `ws chat` does the same on both its paths, exporting the identity before the service restart. `ws oc` on the 2.x shared-service fallback keeps no identity in the service, so the tool shell that arms a wake, a child of the server and not the TUI, has none: no tab record is written and its wakes keep the API send after the tab closes; `ws sessions --record <pid>` names the tab, and a wake turn that asks cannot render until its tab is open.
+through `opencode run`, whose turn cannot ask. A shell that is not a tab (a plain `opencode` TUI, cron) has no identity of its own, so the API send stays unless a tab record naming the session shows it dead. A tab on its own private server (the default) exports the identity and the cold-start plugin records `tabs/<pid>.session`, so a wake after it closes — by a dead record or by a clean exit that removed its records — takes the run send; `ws chat` does the same on both its paths, exporting the identity before the service restart. `ws oc` on the 2.x shared-service fallback keeps no identity in the service, so the tool shell that arms a wake, a child of the server and not the TUI, has none: no tab record is written and its wakes keep the API send after the tab closes; `ws sessions --record <pid>` names the tab, and a wake turn that asks cannot render until its tab is open. An arm to a session whose recorded tab is closed is refused before any timer is written, unless `--allow-orphan` (or `WS_WAKE_ALLOW_ORPHAN=1`) is given; the refusal is recorded in `runs/<slug>/wake.failed`, and `ws wake failed`'s resend command carries `--allow-orphan`.
 On 1.x, and on 2.x with `WS_WAKE_SEND=run`, `opencode run` is the send, and its turn cannot ask either. The open-tab API
 send is why an orchestrator turn started by `ws bg run --wake` or `ws wake` can put a decision to the operator.
 
@@ -158,6 +158,28 @@ probes in the default list are that loop written down: command lookup, printed v
 
 ### What a denial cannot do
 
+- **Private paths are denied by class, not by this machine's home spelling.** In the 2.x permissions array the
+  `read` tool denies `**/.env`, `**/.env.*`, `**/.ssh`, `**/.ssh/**`, `**/.aws`, `**/.aws/**`,
+  `**/.config/opencode`, `**/.config/opencode/**`, `**/.npmrc`, `**/*.pem` and `**/id_*`. The other file tools are
+  not covered: with a private directory as its path, `grep` returned the file's contents and `glob` returned its
+  name, so the deny does not bite for them, and 2.4.5 offers no `list` tool (`.ws-evidence/probe-actions.log`). On
+  both lines the granted shell commands `cat`, `sed`, `grep`, `find`, `head`, `tail`, `less`, `strings` and
+  `base64` deny the same classes as command globs (`cat *.env*`, `grep */.ssh/*`, and so on). Both layers are
+  generated from one `PRIVATE_CLASSES` list in `scripts/opencode_run.py`, which carries each class's `read`
+  resource (the `PRIVATE_PATHS` form) and its shell text (the `PRIVATE_SHELL_PATHS` form);
+  `PRIVATE_SHELL_COMMANDS` names the commands, and `PRIVATE_PATH_ACTIONS` names `read`. `build_config` writes the
+  `read` rules after the read allow, and the `private-denies` command prints the `Bash(...)` rules dispatch
+  appends to `DENY`, the file `bin/ws-run` and the deny guards read, so a build cannot pass one layer and fail the
+  other. A shell rule sees the command text, not parsed arguments, so a command that merely names one of these
+  strings is refused too; the guard cannot tell a search pattern from a path. Deliberate: only the installed 2.x
+  line was probed for a per-path read rule, so the 1.x permission object keeps its plain read allow and gets the
+  path rules through its shell map. Deliberate: the paths stay readable by the workspace's own
+  commands where a task legitimately needs `bin/ws`, `scripts/*` or `plans/*`, and `/tmp` stays usable. This is an
+  accident guard against a model doing what it was not asked to do, not a boundary against a hostile process:
+  builders run as the same user as the orchestrator, and a permitted interpreter can still open what that user can.
+  The separate sandbox step (`WS_SANDBOX=bwrap`) is not on: the installed bwrap is 0.9.0 while
+  `scripts/ws-sandbox-shell.sh` requires 0.12, so the path rules are the layer in place until that build and its
+  bind repair land.
 - **A builder cannot grant itself anything.** The grant and deny files are written outside the worktree, at
   dispatch, and the evidence runner reads them from its environment (the `RUN_GRANTS` and `RUN_DENY` writes in
   `scripts/dispatch.sh`, and the `WS_RUN_GRANTS` and `WS_RUN_DENY` reads in `bin/ws-run`), so the list it is checked

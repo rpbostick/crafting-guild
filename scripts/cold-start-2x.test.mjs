@@ -94,22 +94,43 @@ assert.match(compaction.system[0].text, /BRIEF-RUN-2/, "the compaction hook runs
 assert.equal(compaction.result, undefined, "the compaction hook does not replace the model's summary");
 assert.deepEqual(await systemEvent(hooks, "ses_one"), compaction.system, "requests after a compaction carry the fresh text");
 
-// The first request of a session records its id in runs/<slug>/session.id, once; a later session replaces it. Nothing
-// else is written there: the client exports the id to every shell it runs, so no second record is needed.
 process.env.WS_MEMORY_DIR = "";
 process.env.WS_PROJECT = "fixture-slug";
 const runs = join(work, "runs", "fixture-slug");
 mkdirSync(runs, { recursive: true });
+
+// The shared 2.x service carries a project pin but no WS_TAB_PID (`ws oc`'s launch_shared clears it before `service
+// restart`), and a wake's `opencode run --server --session` can resume a session from another project on it. Its
+// cold-start plugin must not write that session's id into the pin's record. The pair here is the one observed when a
+// murderfield wake landed on crafting-guild's service: another project's session id, this project's WS_PROJECT.
+delete process.env.WS_TAB_PID;
+const otherRuns = join(work, "runs", "murderfield");
+mkdirSync(otherRuns, { recursive: true });
+writeFileSync(join(runs, "session.id"), "ses_fixture_own\n");
+writeFileSync(join(otherRuns, "session.id"), "ses_murderfield\n");
+await systemEvent(await setup(), "ses_murderfield");
+assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_fixture_own\n",
+  "another project's session does not replace this project's session id");
+assert.equal(readFileSync(join(otherRuns, "session.id"), "utf8"), "ses_murderfield\n",
+  "the other project's own record is untouched");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "a session with no tab identity writes nothing");
+
+// A tab's own server carries WS_TAB_PID, so the first request of its session records the id in runs/<slug>/session.id,
+// once; a later session replaces it. The tab record under tabs/<pid>.session is written beside the project file.
+process.env.WS_TAB_PID = "4242";
 const recorder = await setup();
 await systemEvent(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec1\n", "the session id is recorded");
-assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "only session.id is written, and no temp file is left");
+assert.equal(readFileSync(join(runs, "tabs", "4242.session"), "utf8"), "ses_rec1\n", "the tab's session id is recorded");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id", "tabs"],
+  "the project and tab records are written, and no temp file is left");
 writeFileSync(join(runs, "session.id"), "ses_overwritten\n");
 await systemEvent(recorder, "ses_rec1");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_overwritten\n", "a later request does not write again");
 await systemEvent(recorder, "ses_rec2");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec2\n", "a new session records its id");
-assert.deepEqual(readdirSync(runs).sort(), ["session.id"], "a new session still writes nothing but session.id");
+assert.equal(readFileSync(join(runs, "tabs", "4242.session"), "utf8"), "ses_rec2\n", "the tab record follows the new session");
+assert.deepEqual(readdirSync(runs).sort(), ["session.id", "tabs"], "a new session still writes only the two records");
 
 // A ws oc tab exports WS_TAB_PID, so the same id is recorded beside the project file under tabs/<pid>.session. A
 // shell without the tab identity still reads the project file.
@@ -124,15 +145,37 @@ process.env.WS_TAB_PID = "not-a-pid";
 const badTab = await systemEvent(await setup(), "ses_badtab");
 assert.equal(badTab.length, 1, "a bad WS_TAB_PID still gives the session its context");
 assert.equal(existsSync(join(runs, "tabs", "not-a-pid.session")), false, "a bad WS_TAB_PID writes no tab record");
-delete process.env.WS_TAB_PID;
 
-// Without WS_PROJECT the slug comes from the first line of state/current.
+// A session records only for its own pin: state/current names whichever project was selected last, and a tab pinned
+// elsewhere can be served by a process that carries no WS_PROJECT (the 2.x shared service). Reading that file there
+// wrote the tab's id into another project's session.id, where a wake by project would then reach the wrong tab. The
+// valid tab pid stays set here so the tab-record path is exercised rather than skipped for want of an identity.
+process.env.WS_TAB_PID = "4242";
 process.env.WS_PROJECT = "";
 mkdirSync(join(work, "state"), { recursive: true });
 writeFileSync(join(work, "state", "current"), "state-slug\nsecond line\n");
 mkdirSync(join(work, "runs", "state-slug"), { recursive: true });
+writeFileSync(join(work, "runs", "state-slug", "session.id"), "ses_owner\n");
 await systemEvent(await setup(), "ses_state");
-assert.equal(readFileSync(join(work, "runs", "state-slug", "session.id"), "utf8"), "ses_state\n", "the selected slug is recorded");
+assert.equal(existsSync(join(work, "runs", "state-slug", "tabs")), false,
+  "no tab record is written under a project the session is not pinned to");
+assert.equal(readFileSync(join(work, "runs", "state-slug", "session.id"), "utf8"), "ses_owner\n",
+  "the selected project's session id is not replaced by a session pinned elsewhere");
+delete process.env.WS_TAB_PID;
+
+// A pinned tab records its own project even while state/current names another.
+process.env.WS_PROJECT = "pinned-slug";
+process.env.WS_TAB_PID = "4243";
+writeFileSync(join(work, "state", "current"), "state-slug\n");
+mkdirSync(join(work, "runs", "pinned-slug"), { recursive: true });
+await systemEvent(await setup(), "ses_pinned");
+assert.equal(readFileSync(join(work, "runs", "pinned-slug", "session.id"), "utf8"), "ses_pinned\n",
+  "a pinned tab records its own project");
+assert.equal(readFileSync(join(work, "runs", "pinned-slug", "tabs", "4243.session"), "utf8"), "ses_pinned\n",
+  "the pinned tab's own record is written too");
+assert.equal(readFileSync(join(work, "runs", "state-slug", "session.id"), "utf8"), "ses_owner\n",
+  "the project state/current names keeps its own session id");
+delete process.env.WS_PROJECT;
 
 // A slug that would escape runs/ writes nothing; the session still gets its brief.
 process.env.WS_PROJECT = "../../evil";
@@ -145,9 +188,10 @@ assert.deepEqual(readdirSync(work).sort(), before, "the traversal slug writes no
 delete process.env.WS_PROJECT;
 
 // A chat session is briefed with the one line cold-start.sh prints for it, records under runs/chat, and gets no
-// project memory block.
+// project memory block. Both ws chat paths export WS_TAB_PID, so the tab record exists there too.
 process.env.WS_CHAT_DIR = join(work, "chat-dir");
 process.env.WS_CHAT_WORKSPACE = work;
+process.env.WS_TAB_PID = "4244";
 mkdirSync(join(work, "runs", "chat"), { recursive: true });
 const chat = await systemEvent(await setup(), "ses_chat");
 assert.equal(chat.length, 1, "a chat session gets one text part");
@@ -155,8 +199,11 @@ assert.match(chat[0].text, /^BRIEF-RUN-\d+/, "the chat line is cold-start's own 
 assert.doesNotMatch(chat[0].text, /Session-start context|index line/, "a chat session gets no brief header or memory");
 assert.equal(readFileSync(join(work, "runs", "chat", "session.id"), "utf8"), "ses_chat\n",
   "a chat session records its id under runs/chat");
+assert.equal(readFileSync(join(work, "runs", "chat", "tabs", "4244.session"), "utf8"), "ses_chat\n",
+  "a chat tab records its id under tabs/<pid>.session");
 delete process.env.WS_CHAT_DIR;
 delete process.env.WS_CHAT_WORKSPACE;
+delete process.env.WS_TAB_PID;
 
 // A failing script becomes one line and the session goes on.
 const broken = join(work, "cold-start-broken.sh");

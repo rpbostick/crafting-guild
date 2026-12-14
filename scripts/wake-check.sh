@@ -695,6 +695,20 @@ out=$(STANDIN_RUN=refuse ws wake ses_abc123 "hello" 2>&1) && fail "a refused tim
 echo "ws wake refuses a bad session, time, chain or url ok"
 unset STANDIN_RUN
 
+# --allow-orphan is accepted before --session and between it and the message. The leading case used to shift only one
+# flag, so the first order read --session as the session; the second read --allow-orphan as the message.
+out=$(env STANDIN_RUN=hold WS_WAKE_URL="$main_url" "$WS/bin/ws" wake --allow-orphan --session ses_order1 "leading flag" 2>&1) \
+  || fail "ws wake --allow-orphan --session: $out"
+grep -q '^wake ' <<< "$out" || fail "the leading --allow-orphan order did not arm: $out"
+out=$(env STANDIN_RUN=hold WS_WAKE_URL="$main_url" "$WS/bin/ws" wake --session ses_order2 --allow-orphan "between flags" 2>&1) \
+  || fail "ws wake --session --allow-orphan: $out"
+grep -q '^wake ' <<< "$out" || fail "the --allow-orphan between session and message did not arm: $out"
+for order_job in "$runs"/wake/*.job; do
+  [ -f "$order_job" ] || continue
+  rm -f "$order_job" "${order_job%.job}.msg"
+done
+echo "ws wake accepts --allow-orphan before and after the session flag ok"
+
 # An unreachable server: the message is kept in wake.failed and cold start says so, until it is cleared.
 export STANDIN_OC=down WS_WAKE_ATTEMPTS=1 WS_WAKE_BACKSTOP=0
 out=$(ws wake ses_abc123 $'keep this\nmessage' 2>&1) || fail "scheduling failed"
@@ -721,7 +735,8 @@ grep -q 'undelivered: client detached' "$runs/wake.log" || fail "no undelivered 
 grep -q ' delivered to ' "$runs/wake.log" && fail "a detached wake also logged delivered: $(tail -n 2 "$runs/wake.log")"
 [ "$(wc -l < "$log/oc.calls")" = 1 ] || fail "a detached wake retried: $(wc -l < "$log/oc.calls") calls"
 out=$(ws wake failed 2>&1); grep -q 'detached message' <<< "$out" || fail "ws wake failed does not list it: $out"
-grep -q 'resend: ws wake ses_abc123' <<< "$out" || fail "ws wake failed names no re-send command: $out"
+grep -q 'resend: ws wake ses_abc123 --allow-orphan' <<< "$out" \
+  || fail "ws wake failed names no re-send command carrying --allow-orphan: $out"
 out=$("$WS/scripts/cold-start.sh" --brief "$slug" 2>&1)
 grep -q 'WAKE FAILED: 1 undelivered' <<< "$out" || fail "cold start does not name the detached record: $out"
 grep -q 'runs/' <<< "$out" && grep -q 'wake.failed' <<< "$out" || fail "cold start does not name the file: $out"

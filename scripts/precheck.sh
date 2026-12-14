@@ -59,6 +59,28 @@ done | sort -u | while IFS=$'\t' read -r dir p; do
   for c in "$p" "$dir/$p"; do git -C "$wt" cat-file -e "$tip:$c" 2>/dev/null || [ -e "$wt/$c" ] && continue 2; done; echo "$p"; done | head -10 | paste -sd' ')
 [ -n "$missing" ] && flag 4 "paths named in added lines that are not in the branch: $missing"
 
+# Rule 4, evidence paths: prose often names a saved log or source body under .ws-evidence/, which is untracked and
+# so skipped by the branch path check above. A report that names a log it did not save is still a broken reference,
+# and the film-school fix rounds and the ww1 round each had a named evidence file or source body that was not there.
+# Check those paths in the worktree. A scratch file is working state, not evidence, so it stays out of the check.
+missing_evidence=$(printf '%s\n' "$prose" | while IFS=$'\t' read -r file line; do
+  case "$line" in *'`'*) ;; *) continue ;; esac
+  case "$file" in */*) dir=${file%/*} ;; *) dir=. ;; esac
+  spans_of "$line"
+  for span in "${spans[@]}"; do
+    p="${span%%:*}"
+    case "$p" in
+      .ws-evidence/scratch/*|*/.ws-evidence/scratch/*) continue ;;
+      .ws-evidence/*|*/.ws-evidence/*) ;;
+      *) continue ;;
+    esac
+    case "$p" in *'*'*|*://*) continue ;; esac
+    for c in "$p" "$dir/$p"; do [ -e "$wt/$c" ] && continue 2; done
+    echo "$p"
+  done
+done | sort -u | head -10 | paste -sd' ')
+[ -n "$missing_evidence" ] && flag 4 "evidence paths named in added lines that are not in the worktree: $missing_evidence"
+
 # Rule 4, citations: a backticked `path:NNN` or `path:NNN-MMM` names a line that exists at the tip, and an
 # identifier backticked on the same added line occurs within 3 lines of that cite. The path check above only sees a
 # backticked path containing a slash; a cite whose path cannot be resolved, including a bare `README.md:999`, is

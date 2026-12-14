@@ -4,8 +4,9 @@
 # Usage: chain-watch.sh [--project slug] [--arm|--disarm|--status]
 # State: runs/<slug>/chain.notified holds "<mtime>\t<status line>" already announced, so a stop with the same text
 # but a newer status file wakes again (a chain that stops, resumes and stops for the same reason).
-# runs/<slug>/chain-watch.env carries the arming tab's identity (WS_TAB_PID, WS_TAB_SLUG, OPENCODE_SESSION_ID) so the
-# fired wake reaches that tab instead of whichever tab last wrote the project's session.id and oc.* files; it also
+# runs/<slug>/chain-watch.env carries the arming tab's identity (WS_TAB_PID, WS_TAB_STARTED, WS_TAB_SLUG,
+# OPENCODE_SESSION_ID) so the fired wake reaches that tab instead of whichever tab last wrote the project's session.id
+# and oc.* files, and so a reused pid is not mistaken for it; it also
 # carries a 2.x service password as a fallback. The unit reads it through EnvironmentFile=, and check reads it too so
 # a direct run behaves like the timer's service. The password is a fallback, not the source: the fired wake resolves
 # the service's current password from its state file, and only an unreadable state path uses this copy. A variable
@@ -24,7 +25,15 @@ if [ "$action" = arm ]; then
   slug="$resolved"
 fi
 load_project "$slug"
-unit_dir="${WS_WAKE_UNIT_DIR:-$HOME/.config/systemd/user}"
+unit_dir="${WS_WAKE_UNIT_DIR:-}"
+# A selftest path can lose WS_WAKE_UNIT_DIR (a focused case, or a child that drops it). It must then name the suite's
+# scratch directory, so a test can never arm a unit in the real user unit directory.
+if [ -z "$unit_dir" ] && [ -n "${WS_SELFTEST:-}" ]; then
+  [ -n "${WS_SELFTEST_WAKE_UNIT_DIR:-}" ] \
+    || die "selftest: WS_WAKE_UNIT_DIR or WS_SELFTEST_WAKE_UNIT_DIR must name the scratch unit directory"
+  unit_dir="$WS_SELFTEST_WAKE_UNIT_DIR"
+fi
+unit_dir="${unit_dir:-$HOME/.config/systemd/user}"
 unit="ws-chain-watch-$SLUG"
 timer="$unit_dir/$unit.timer"; service="$unit_dir/$unit.service"
 env_file="$RUNS/chain-watch.env"
@@ -65,12 +74,16 @@ env_write() { # <var> <value>
 
 # Write the arming shell's tab identity into the environment file, so the fired check wakes that tab rather than the
 # one that last wrote runs/<slug>/session.id and oc.port. A shell with no live tab record and no session id writes
-# nothing; check then keeps its per-project fallback. WS_TAB_SLUG names the tab's project beside its pid.
+# nothing; check then keeps its per-project fallback. WS_TAB_SLUG names the tab's project beside its pid, and
+# WS_TAB_STARTED carries the start time tab.<pid> recorded at arm time: the fire compares it with ps, so a pid the
+# system reused after the record was pruned cannot pass as the tab that armed the watchdog.
 write_tab_env() {
-  local tab_pid
+  local tab_pid tab_started
   tab_pid=$(oc_caller_tab_pid "$SLUG" 2>/dev/null) || tab_pid=""
   if [ -n "$tab_pid" ]; then
     env_write WS_TAB_PID "$tab_pid" || return 1
+    tab_started=$(head -n1 "${WS_TAB_RUNS_ROOT:-$WS/runs}/$SLUG/tab.$tab_pid" 2>/dev/null)
+    [ -z "$tab_started" ] || env_write WS_TAB_STARTED "$(tab_started_to_env "$tab_started")" || return 1
     env_write WS_TAB_SLUG "${WS_TAB_SLUG:-$SLUG}" || return 1
   fi
   [ -z "${OPENCODE_SESSION_ID:-}" ] || env_write OPENCODE_SESSION_ID "$OPENCODE_SESSION_ID" || return 1
@@ -97,17 +110,20 @@ write_password_file() {
 # Read the environment file into this process the way systemd's EnvironmentFile= does for the unit, without shell
 # expansion: values can hold `$` or other characters a sourced file would change. A missing file is not an error; the
 # fire then uses the per-project fallback. Only the variables this script writes are accepted.
-# The tab identity is used only while that tab is live. A closed tab leaves its record behind, and a wake that kept its
-# session id would deliver to a conversation nobody has open; oc_live_tabs deletes the stale record and this leaves the
-# variables unset, so wake_session and wake_url fall back to runs/<slug>/session.id and the per-project server records.
-# Deliberate: a missing or unreadable tab record counts as closed for the same reason it cannot name a live tab.
+# The recorded identity is exported whether that tab is live or gone. A live tab uses it as before, so wake_session and
+# wake_url reach its own session and server. A closed tab's stale record is pruned first, so the wake does not refuse
+# the stop notice as a closed target; the exported pid and its arm-time start time still reach the wake's own job,
+# where fire_send sees a gone pid, or a reused one whose start time differs, and sends through opencode run to that
+# tab's session, not an API no client renders.
+# Deliberate: a missing or unreadable tab record counts as gone for the same reason it cannot name a live tab.
 load_arm_env() {
-  local key value tab_pid="" tab_slug="" session_id="" fallback_password=""
+  local key value tab_pid="" tab_slug="" tab_started="" session_id="" fallback_password=""
   [ -r "$env_file" ] || return 0
   while IFS='=' read -r key value; do
     case "$key" in
       WS_TAB_PID) tab_pid="$value" ;;
       WS_TAB_SLUG) tab_slug="$value" ;;
+      WS_TAB_STARTED) tab_started="$value" ;;
       OPENCODE_SESSION_ID) session_id="$value" ;;
       WS_WAKE_FALLBACK_PASSWORD) fallback_password="$value" ;;
       *) continue ;;
@@ -115,12 +131,21 @@ load_arm_env() {
   done < "$env_file"
   # systemd has already put any EnvironmentFile values in this process's environment, so a stale one must be cleared
   # as well as not assigned.
-  unset WS_TAB_PID WS_TAB_SLUG OPENCODE_SESSION_ID
-  if [ -n "$tab_pid" ] && oc_tab_live "$SLUG" "$tab_pid"; then
-    export WS_TAB_PID="$tab_pid"
-    [ -z "$tab_slug" ] || export WS_TAB_SLUG="$tab_slug"
-    [ -z "$session_id" ] || export OPENCODE_SESSION_ID="$session_id"
+  unset WS_TAB_PID WS_TAB_SLUG WS_TAB_STARTED OPENCODE_SESSION_ID
+  # Read the record's start time before the liveness read below can prune it: an environment file from before this
+  # variable existed still has only the pid, and the record is the one place its start time survives. The value stays
+  # space-free for the fired wake's environment.
+  if [ -n "$tab_pid" ]; then
+    [ -n "$tab_started" ] || tab_started=$(head -n1 "${WS_TAB_RUNS_ROOT:-$WS/runs}/$SLUG/tab.$tab_pid" 2>/dev/null)
+    [ -z "$tab_started" ] || tab_started=$(tab_started_to_env "$tab_started")
+    # Prune a closed tab's record before the wake reads it, then export the identity either way. The wake's job records
+    # the pid and start time, so a gone tab, or a pid since reused, reaches fire_send's run send rather than the API.
+    oc_tab_live "$SLUG" "$tab_pid" || true
   fi
+  [ -z "$tab_pid" ] || export WS_TAB_PID="$tab_pid"
+  [ -z "$tab_started" ] || export WS_TAB_STARTED="$tab_started"
+  [ -z "$tab_slug" ] || export WS_TAB_SLUG="$tab_slug"
+  [ -z "$session_id" ] || export OPENCODE_SESSION_ID="$session_id"
   [ -z "$fallback_password" ] || export WS_WAKE_FALLBACK_PASSWORD="$fallback_password"
 }
 

@@ -64,3 +64,12 @@ and nothing switched until the bench matches the current line.
 
 - Add the version's project-specific lesson to a private lessons file and a generic line to
   `lessons/orchestrator.md` if one fits, and update `MODIFYING.md` with the files a version change touches.
+
+## 9. Forking an older release
+
+Every published release is a complete, self-contained workspace at a tag: the tool, its tests, the docs and the
+role sheets, with the private overlays (plans, project confs, local lessons, the journey's changelog) never
+shipped. Anyone who wants a foundation can fork a release tag, keep its licence and the credits it carries, and
+start from its fresh history; the version's own tests and the `release-audit.md` checklist are the bar a fork
+inherits, and this page's steps are how it moves to a later line without repeating the mistakes this repository
+paid for.

@@ -87,6 +87,15 @@ if [ -n "$build_cap" ]; then
   [ "$build_cap" -gt 0 ] || die "WS_BUILDER_CONTEXT_CAP must be positive"
   [ "$build_window" -gt "$build_cap" ] || die "WS_BUILDER_CONTEXT_CAP ($build_cap) must be below WS_BUILDER_CONTEXT_WINDOW ($build_window)"
 fi
+# The step cap is a bench arm's switch, not a live policy: empty leaves it off, and 0 is the same off. Only the
+# OpenCode launcher can enforce it, so a positive cap on a Claude run is refused instead of silently ignored.
+max_steps="${WS_MAX_STEPS-}"
+if [ -n "$max_steps" ]; then
+  case "$max_steps" in *[!0-9]*) die "WS_MAX_STEPS takes a whole number of steps, not '$max_steps'" ;; esac
+  if [ "$agent" != opencode ] && [ "$max_steps" -gt 0 ]; then
+    die "WS_MAX_STEPS is OpenCode's step cap; it does not apply to --agent claude"
+  fi
+fi
 # OpenCode takes effort as a model variant. An unknown one fails here, with the model's list, rather than after
 # OpenCode has started without the reasoning the caller asked for. 2.x has no verbose model listing and no
 # --variant: the name is passed in the model reference as provider/model#variant, so it is checked by the provider.
@@ -166,9 +175,9 @@ TOOLS=(Read Grep Glob "Edit(./**)"
   # and `sed`'s e command already carry; it is granted for the report arithmetic builders kept losing turns on.
   "Bash(sort *)" "Bash(sort)" "Bash(test *)" "Bash(true)" "Bash(sqlite3 --version)"
   # Read-only git and filter forms the 2026-12-05 audit counted as denials: history and object reads, the tag list,
-  # the verbose branch list, and cut. The writing forms stay refused (`git tag`, `git branch`) since only these
+  # the verbose branch list, cut and tr. The writing forms stay refused (`git tag`, `git branch`) since only these
   # spellings are granted.
-  "Bash(git rev-list*)" "Bash(git cat-file*)" "Bash(git tag --list*)" "Bash(git branch -vv)" "Bash(cut *)"
+  "Bash(git rev-list*)" "Bash(git cat-file*)" "Bash(git tag --list*)" "Bash(git branch -vv)" "Bash(cut *)" "Bash(tr *)"
   "Bash(git branch --contains *)" "Bash(git branch -a --contains *)"
   # Read-only probes the audit found builders denied: command lookup, printed versions, jq, echo and a syntax
   # compile. The versions are listed, not `* --version`: that leading wildcard also runs a script ending in it.
@@ -320,6 +329,12 @@ for i in python python3 node perl ruby; do
   done
 done
 for d in "${interpreter_deny[@]}"; do DENY+=("Bash($d)" "Bash(*/$d)"); done
+# Private paths are denied for the granted shell commands by class, never by this machine's home spelling. The same
+# list builds the file-tool rules in build_config, so the client's permission map and this deny file (which bin/ws-run
+# and the deny guards read) cannot drift. They are added after every allow, as the last matching rule wins.
+private_denies=$(python3 -I "$WS/scripts/opencode_run.py" private-denies) || die "could not build the private-path deny list"
+while IFS= read -r p; do [ -n "$p" ] && DENY+=("$p"); done <<< "$private_denies"
+# The command-grant derivation starts here; the docs count case evaluates the DENY construction down to this marker.
 # Every backticked command in the task's "## Commands" section is granted by its name: its first word (first two
 # for npx, npm, node, python3, python, git), except a shell, which is granted as the exact entry written so
 # `bash scripts/t.sh` never becomes `Bash(bash*)` and with it `bash -c 'anything'`. A shell entry whose script is
@@ -975,7 +990,7 @@ printf '%s\n' "${TOOLS[@]}" | sed -n 's/^Bash(\(.*\))$/\1/p' | grep -v '/bin/ws-
 printf '%s\n' "${DENY[@]}" | sed -n 's/^Bash(\(.*\))$/\1/p' > "$RUN_DENY"
 if $dry; then
   [ "$agent" = opencode ] && { echo "agent: opencode model: $model${variant:+ variant: $variant}"; echo "opencode config ($oc_config):"; cat "$oc_config"; }
-  echo "cwd: $wt"; echo "tools: ${TOOLS[*]}"; echo "deny: ${DENY[*]}"; echo "budget: \$$budget timeout: $tmo model: ${model:-default} memory cap: ${WS_BUILDER_MEM:-none}"
+  echo "cwd: $wt"; echo "tools: ${TOOLS[*]}"; echo "deny: ${DENY[*]}"; echo "budget: \$$budget timeout: $tmo model: ${model:-default} steps: ${max_steps:-off} memory cap: ${WS_BUILDER_MEM:-none}"
   $research && echo "research: webfetch, websearch, subagent and .ws-evidence/tools/research-fetch.py / .ws-evidence/tools/research-claims.py / .ws-evidence/tools/research-quality.py are granted, and agents/researcher.md is in the prompt"
   $plain && echo "plain: no # Result schema or # Result block in the prompt, no --json-schema, no result validation or repair turn, no result check; grants, deny list, budget, timeout, memory cap and the evidence runner are unchanged"
   echo "prompt bytes: ${#prompt}"; echo "evidence: $wt/.ws-evidence"; echo "base: $(git -C "$wt" rev-parse HEAD)"
@@ -996,7 +1011,7 @@ claude_version=""
 if [ "$agent" = claude ]; then
   claude_version=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 fi
-{ echo "task=$(cd "$(dirname "$task")" && pwd)/$(basename "$task")"; echo "started=$(now_local)"; echo "budget=$budget"; echo "timeout=$tmo"; echo "worktree=$wt"; if [ -n "$claude_version" ]; then echo "claude_version=$claude_version"; fi; if $plain; then echo "plain=1"; fi; if $research; then echo "research=1"; fi; } > "$RUNS/$name.task.txt"
+{ echo "task=$(cd "$(dirname "$task")" && pwd)/$(basename "$task")"; echo "started=$(now_local)"; echo "budget=$budget"; echo "timeout=$tmo"; echo "worktree=$wt"; if [ -n "$claude_version" ]; then echo "claude_version=$claude_version"; fi; if [ -n "$max_steps" ]; then echo "max_steps=$max_steps"; fi; if $plain; then echo "plain=1"; fi; if $research; then echo "research=1"; fi; } > "$RUNS/$name.task.txt"
 start_sha=$(git -C "$wt" rev-parse HEAD); echo "since=$start_sha" >> "$RUNS/$name.task.txt"
 # Memory cap: the run gets its own systemd scope, so a runaway script is killed alone (OOMPolicy=continue
 # keeps the builder alive to see it) instead of the kernel taking out the editor the session runs in.
@@ -1004,7 +1019,8 @@ start_sha=$(git -C "$wt" rev-parse HEAD); echo "since=$start_sha" >> "$RUNS/$nam
 # and reclaimed instead of killed; MemoryMax stays the hard stop for a true runaway. A little swap is the valve
 # between them: a transient spike pages out rather than ending the run. A hard Max with no swap is what killed
 # three suite runs on 2026-12-04/05.
-cap=() mem="uncapped"
+cap=() step_env=() mem="uncapped"
+[ -n "$max_steps" ] && step_env=(WS_MAX_STEPS="$max_steps")
 if [ -n "$WS_BUILDER_MEM" ] && systemd-run --user --scope --quiet true >/dev/null 2>&1; then
   cap=(systemd-run --user --scope --quiet -p "MemoryMax=$WS_BUILDER_MEM" -p OOMPolicy=continue)
   [ -n "${WS_BUILDER_MEM_HIGH:-}" ] && cap+=(-p "MemoryHigh=$WS_BUILDER_MEM_HIGH")
@@ -1015,7 +1031,7 @@ fi
   cd "$wt"
   # Pin the builder to its own project: the sheet's precheck resolves the project with no --project flag, and the
   # dispatching shell can be pinned to another one (a bench of a second project, for instance).
-  WS_PROJECT="$SLUG" WS_RUN_GRANTS="$RUN_GRANTS" WS_RUN_DENY="$RUN_DENY" "${cap[@]}" timeout --kill-after=30s "$tmo" "${cmd[@]}" < /dev/null > "$RUNS/$name.jsonl" 2>&1
+  env WS_PROJECT="$SLUG" WS_RUN_GRANTS="$RUN_GRANTS" WS_RUN_DENY="$RUN_DENY" ${step_env[@]+"${step_env[@]}"} "${cap[@]}" timeout --kill-after=30s "$tmo" "${cmd[@]}" < /dev/null > "$RUNS/$name.jsonl" 2>&1
   rc=$?
   # One ledger row per Claude run that reached the client; a dispatch refused before it started writes none.
   if [ "$agent" = claude ] && [ "$rc" -ne 127 ]; then

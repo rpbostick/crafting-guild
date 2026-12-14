@@ -2,6 +2,18 @@
 
 Versions of Crafting Guild. `ws version` prints the current one.
 
+## Unreleased
+
+Entries here move under the release's date heading when it is set.
+
+## 2026.12.14
+
+- **A builder cannot open your private paths.** A builder's generated config now refuses `.env`, `.ssh`, `.aws`, `.config/opencode`, `.npmrc`, `*.pem` and `id_*` for the file-open tool and for the shell commands it is granted (`cat`, `sed`, `grep`, `find`, `head`, `tail`, `less`, `strings`, `base64`), written after every allow because the client applies the last matching rule. The rules were probed against the installed client rather than assumed: the `read` deny and the shell rules bite, and the search tools (`grep`, `glob`) do not, so those rules were dropped and `docs/tool-calls.md` says which actions are covered. This is an accident guard, not a boundary — a builder still runs as your user, and the sandbox step is recorded separately.
+- **A wake records only the project it is pinned to.** The 2.x cold-start plugin no longer falls back to `state/current` for `runs/<slug>/session.id`; a session with no pin records nothing, and a caller with no exported `OPENCODE_SESSION_ID` falls back to that file and fails with "no recorded session id" only when no session has recorded one. The docs, `AGENTS.md` and `MODIFYING.md` say so in the same words.
+- **The bench counts what a run actually does.** `ws bench report` gained a `calls` column (one per tool call — top-level on OpenCode, nested in the assistant message on Claude) and a `calls/merge` line that refuses to average a subset of an arm; an arm may carry its own copy of a corpus task, so two brief shapes can be compared on identical requirements; a run's done-when count comes from the brief it dispatched; and `--arm …,steps=N` caps that arm's builder at N steps (off by default).
+- **A broken log is explained, not a traceback.** A `step_finish` record with no numeric cost now produces "stopped: … no numeric cost" with the record's line and a non-zero exit, instead of a crash before the message could be reached.
+- **Smaller fixes.** The status line counts Claude's nested tool calls as well as OpenCode's; `reports/measures.md` lists the calls measure with the rest; the arms record names its `steps` field; and the docs no longer say an arm without `steps` is always uncapped.
+
 ## 2026.12.07
 
 - **OpenCode 2.4.5.** The installed client and the client floor are 2.4.5; `ws doctor` and `ws doctor --parity` pass on it.

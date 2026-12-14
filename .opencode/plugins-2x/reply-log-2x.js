@@ -4,6 +4,9 @@ import { Plugin } from "@opencode/plugin";
 
 // 2.x has no `experimental.text.complete`; `session.text.ended` carries the completed text but is read-only, so
 // this port saves the reply and its dated entry and cannot put the `━━ HH:MM ━━` banner on the visible reply.
+// Deliberate: unlike the cold-start plugin, this one keeps the state/current fallback. It writes replies.md, not
+// session.id, so a wrong project cannot send a wake to another tab; and an unpinned session still gets its reply
+// archived under the selected project instead of losing the entry. The record a wake needs is the pin-only one.
 function readSlug(directory, pinned) {
   if (pinned) return pinned.trim();
   const fromEnv = (process.env.WS_PROJECT ?? "").trim();

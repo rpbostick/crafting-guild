@@ -192,7 +192,7 @@ ws chain-wait                   wait on the project's running chain (from any se
 ws chain-watch [--arm|--disarm|--status]   the stop watchdog: a persistent timer that wakes the session when a
                                 chain stops while no turn is watching (armed by ws chain; no model call while running)
                                 exit 5 when a running/waiting status has no live chain (DEAD: re-run ws chain <queue>)
-ws wake <session|current> "<message>" [--at <time>|--when-chain-stops|--every <OnCalendar> [--until YYYY-MM-DD]] [--url <server>]
+ws wake <session|current> "<message>" [--at <time>|--when-chain-stops|--every <OnCalendar> [--until YYYY-MM-DD]] [--url <server>] [--allow-orphan]
                                 send one message into an idle OpenCode session from a systemd timer: now, at a time,
                                 when the chain stops, or on a calendar spec repeating until a date (persistent unit
                                 files under WS_WAKE_UNIT_DIR); current is the calling shell's own
@@ -202,18 +202,22 @@ ws wake <session|current> "<message>" [--at <time>|--when-chain-stops|--every <O
                                 port ws oc recorded, else 4096, and a default is resolved again when the wake fires;
                                 the server password is OPENCODE_SERVER_PASSWORD on 1.x and OPENCODE_PASSWORD (or
                                 OPENCODE_SERVER_PASSWORD) on 2.x, from the environment; WS_WAKE_SEND=run keeps the
-                                1.x send on 2.x and reaches the timer like the passwords do
+                                1.x send on 2.x and reaches the timer like the passwords do; a session whose tab
+                                record says that tab closed is refused before any unit is written, naming
+                                --allow-orphan, which arms it anyway
 ws wake list | ws wake cancel <id> | ws wake failed [--clear]   pending wakes; a recurring one shows its spec,
                                 next run and end date; cancel disables its timer and deletes both unit files;
                                 undelivered ones stay in runs/<slug>/wake.failed, and cold start names them until
                                 cleared; a delivery that cannot start a turn (the client is detached) leaves one
                                 too, and `ws wake failed` names the re-send command
-ws bg run <name> [--wake <session|current>] [--watch <regex>]... -- <command...>
+ws bg run <name> [--wake <session|current>] [--allow-orphan] [--watch <regex>]... -- <command...>
                                 run a command detached in the project's runs directory, writing
                                 runs/<slug>/bg/<name>.{pid,log,exit}; returns at once; --wake sends "bg <name>
                                 exited <code>; log <path>" into that OpenCode session when it ends; each --watch
                                 reports the first log line matching its extended regex once, through --wake as
-                                "bg <name> matched '<regex>': <line>" or to runs/<slug>/bg/<name>.matches
+                                "bg <name> matched '<regex>': <line>" or to runs/<slug>/bg/<name>.matches; a
+                                --wake target whose tab record says that tab closed is refused before the
+                                command starts, naming --allow-orphan, which starts it and lets that wake fire
 ws bg watch <name> <regex> [--wake <session|current>]   add a watch to a command already running
 ws bg list | ws bg log <name> [--tail N] | ws bg wait <name> [--timeout S] | ws bg stop <name>
                                 background commands: what runs or its exit code and each watch pattern as pending
@@ -235,10 +239,10 @@ ws precheck <name>              the checklist rules a script can check (ws revie
 ws evidence-claims <name>       the done-when evidence claims a script can check (ws review runs it)
 ws audit [days]                 what builders keep doing by hand, from the run logs (default 30 days)
 ws bench add <name>...          add merged runs to the project's replay corpus (plans/<slug>/bench/)
-ws bench run <slug> --arm L=<git-ref|dir>[,agent=claude|opencode][,model=M][,temp=T][,top_p=P][,effort=E] --arm L2=...
+ws bench run <slug> --arm L=<git-ref|dir>[,agent=claude|opencode][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N] --arm L2=...
          [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...]
                                 replay corpus tasks from their base commit under each arm of builder instructions
-                                (agent, model, sampling and effort/variant), blind-review (unless --review none, or
+                                (agent, model, sampling, effort/variant and step cap), blind-review (unless --review none, or
                                 --plain without --review) and test each run, record it (runs/<slug>/bench/runs.tsv);
                                 resumable
                                 a directory arm is looked up in the current directory, then in the workspace (a bench
@@ -259,7 +263,7 @@ ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [
                                 and a ws review-doc verdict when one is on file; a missing file reads n/a with why;
                                 a run with no row is added under arm "research" (--task, --arm, --trial, --base override)
 ws bench report [--baseline L|recorded] [--runs DIR] <slug>...   quality first, then cost, per arm (agent, model,
-                                temperature, top_p, effort) and task;
+                                temperature, top_p, effort, steps) and task;
                                 flags a quality drop; recorded = the corpus tasks' first runs as recorded, not replayed;
                                 --runs reads another runs/ directory (a linked worktree has none of its own)
 ws stop <name>                  stop a running builder
@@ -485,7 +489,40 @@ case "$cmd" in
   look) "$WS/scripts/look.sh" ${proj:+--project "$proj"} "$@" ;;
   stop-note) "$WS/scripts/stop-note.sh" ${proj:+--project "$proj"} "$@" ;;
   wake) "$WS/scripts/wake.sh" ${proj:+--project "$proj"} "$@" ;;
-  bg) "$WS/scripts/bg.sh" ${proj:+--project "$proj"} "$@" ;;
+  bg)
+    if [ "${1:-}" = run ]; then
+      # `ws bg run --wake` arms its wake when the job exits, not here, but a closed target is refused before the job
+      # starts: letting it start only to have its exit wake refused would defer the refusal to a recorded notice the
+      # operator has to resend. --allow-orphan is stripped before bg.sh sees it (that script takes no such flag) and
+      # exported so the job's own exit wake carries the same choice.
+      bg_args=(); bg_wake=""; bg_await=""; bg_allow=false; bg_after=false
+      for bg_arg in "$@"; do
+        if $bg_after; then bg_args+=("$bg_arg"); continue; fi
+        if [ -n "$bg_await" ]; then
+          [ "$bg_await" = wake ] && bg_wake="$bg_arg"
+          bg_args+=("$bg_arg"); bg_await=""; continue
+        fi
+        case "$bg_arg" in
+          --) bg_after=true; bg_args+=("$bg_arg") ;;
+          --wake) bg_await=wake; bg_args+=("$bg_arg") ;;
+          --watch) bg_await=watch; bg_args+=("$bg_arg") ;;
+          --allow-orphan) bg_allow=true ;;
+          *) bg_args+=("$bg_arg") ;;
+        esac
+      done
+      if [ -n "$bg_wake" ]; then
+        load_project "${proj:-}"
+        bg_session=$(wake_session "$bg_wake") || exit 1
+        if $bg_allow; then
+          export WS_WAKE_ALLOW_ORPHAN=1
+        else
+          refuse_closed_wake_target "$SLUG" "$bg_session"
+        fi
+      fi
+      "$WS/scripts/bg.sh" ${proj:+--project "$proj"} ${bg_args[@]+"${bg_args[@]}"}
+    else
+      "$WS/scripts/bg.sh" ${proj:+--project "$proj"} "$@"
+    fi ;;
   ask) bash "$WS/scripts/ask.sh" ${proj:+--project "$proj"} "$@" ;;
   release) "$WS/scripts/release.sh" ${proj:+--project "$proj"} "$@" ;;
   site) "$WS/scripts/site.sh" ${proj:+--project "$proj"} "$@" ;;

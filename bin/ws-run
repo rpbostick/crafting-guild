@@ -58,6 +58,14 @@ $allowed || {
   exit 2
 }
 mkdir -p .ws-evidence
+# A command the client moves to the background is re-run every ~15 s (OpenCode 2.4.5, 2026-12-13: one
+# Blender build became hundreds of processes and took the machine down). A live label makes every re-run
+# exit at once; the first copy holds the lock until it finishes.
+exec 9>".ws-evidence/$label.lock"
+if ! flock -n 9; then
+  echo "ws-run: $label is already running (another copy holds .ws-evidence/$label.lock); refusing a second copy" >&2
+  exit 3
+fi
 log=".ws-evidence/$label.log"; t0=$(date +%s)
 { echo "\$ $cmd"; echo "# started $(date '+%Y-%m-%d %H:%M:%S %Z')"; } > "$log"
 "$@" >> "$log" 2>&1; rc=$?

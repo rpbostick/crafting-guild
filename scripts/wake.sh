@@ -16,7 +16,7 @@ slug=""; if [ "${1:-}" = --project ]; then slug="${2:?--project needs a slug}"; 
 load_project "$slug"
 WAKE_DIR="$RUNS/wake"; FAILED="$RUNS/wake.failed"; WAKE_LOG="$RUNS/wake.log"
 WAKE_UNIT_DIR="${WS_WAKE_UNIT_DIR:-$HOME/.config/systemd/user}"
-usage() { die "usage: ws wake [--session] <session|current> \"<message>\" [--at <time>|--when-chain-stops] [--every <OnCalendar>] [--until YYYY-MM-DD] [--url <server>] [WS_WAKE_SEND=run keeps the 1.x send] | ws wake list | ws wake cancel <id> | ws wake failed [--clear]"; }
+usage() { die "usage: ws wake [--session] <session|current> \"<message>\" [--at <time>|--when-chain-stops] [--every <OnCalendar>] [--until YYYY-MM-DD] [--url <server>] [--allow-orphan] [WS_WAKE_SEND=run keeps the 1.x send] | ws wake list | ws wake cancel <id> | ws wake failed [--clear]"; }
 unit_of() { echo "ws-wake-$SLUG-$1"; }
 one_line() { printf '%s' "$1" | tr '\n\r\t' '   '; }
 # The password variables the line's client reads: 2.x takes OPENCODE_PASSWORD for the fixed `opencode` user and still
@@ -27,15 +27,17 @@ password_vars() {
   if [ "$(opencode_line)" = 2 ]; then printf 'OPENCODE_PASSWORD\nOPENCODE_SERVER_PASSWORD\n'; else printf 'OPENCODE_SERVER_PASSWORD\nOPENCODE_SERVER_USERNAME\n'; fi
 }
 # The variables a timer must copy from the arming shell: the line's password variables, the client selector when one
-# is set, the send selection, whose fallback fire() reads, and the arming tab's pid, which lets a fire resolve that
-# tab's own server while it is live and recognise the tab once it has closed. None is secret, but forwarding them by
-# name in a transient unit keeps their values off the command line; a persistent unit gets them from the same 0600
-# environment file the passwords use.
+# is set, the send selection, whose fallback fire() reads, and the arming tab's pid and recorded start time, which let
+# a fire resolve that tab's own server while it is live and recognise the tab once its pid has closed or been reused.
+# None is secret, but forwarding them by name in a transient unit keeps their values off the command line; a
+# persistent unit gets them from the same 0600 environment file the passwords use. WS_TAB_STARTED is space-free
+# (tab_started_to_env), so a systemd environment file can hold it.
 forward_vars() {
   password_vars
   [ -z "${WS_OPENCODE_BIN:-}" ] || printf '%s\n' WS_OPENCODE_BIN
   [ -z "${WS_WAKE_SEND:-}" ] || printf '%s\n' WS_WAKE_SEND
   [ -z "${WS_TAB_PID:-}" ] || printf '%s\n' WS_TAB_PID
+  [ -z "${WS_TAB_STARTED:-}" ] || printf '%s\n' WS_TAB_STARTED
 }
 local_date() { if [ -n "${WS_TZ:-}" ]; then TZ="$WS_TZ" date "$@"; else date "$@"; fi; }
 chain_running() { pid_file_alive "$RUNS/chain.pid"; }
@@ -90,23 +92,47 @@ EOF
 }
 
 schedule() {
-  # --session and --wake name the session as a flag, the spelling ws bg run uses.
-  case "${1:-}" in --session|--wake) shift ;; esac
-  local session="${1:-}" message="${2:-}" at="" chain=false every="" until="" url="" when="now" epoch id unit calendar env_file="" svc_password="" var ocbin
+  local allow_orphan=false session message
+  # --session and --wake name the session as a flag, the spelling ws bg run uses. --allow-orphan is accepted here too,
+  # before the session or between it and the message, so neither flag order is read as the session or the message.
+  while [ $# -gt 0 ]; do case "$1" in
+    --session|--wake) shift ;;
+    --allow-orphan) allow_orphan=true; shift ;;
+    *) break ;;
+  esac; done
+  local at="" chain=false every="" until="" url="" when="now" epoch id unit calendar env_file="" svc_password="" var ocbin
   local url_source="default" tab_pid="" armed_tab_pid="" armed_tab_started=""
   local -a fvars
   mapfile -t fvars < <(forward_vars)
   [ $# -ge 2 ] || usage
+  session="${1:-}"
+  shift
+  while [ $# -gt 0 ]; do case "$1" in
+    --allow-orphan) allow_orphan=true; shift ;;
+    *) break ;;
+  esac; done
+  message="${1:-}"
+  [ $# -eq 0 ] || shift
   session=$(wake_session "$session") || exit 1
-  shift 2
   while [ $# -gt 0 ]; do case "$1" in
     --at) at="${2:?--at needs a time}"; shift 2 ;;
     --when-chain-stops) chain=true; shift ;;
     --every) every="${2:?--every needs an OnCalendar spec}"; shift 2 ;;
     --until) until="${2:?--until needs a date}"; shift 2 ;;
     --url) url="${2:?--url needs a server}"; shift 2 ;;
+    --allow-orphan) allow_orphan=true; shift ;;
     *) die "unknown flag $1" ;;
   esac; done
+  [[ $session =~ ^ses_[A-Za-z0-9]+$ ]] || die "not a session id: $session (OpenCode's look like ses_...)"
+  [ -n "$message" ] || die "the message is empty"
+  # A target whose tab record says that tab closed would fire into a conversation no client renders. The records are
+  # the whole signal, so this refusal works with the client and the server down. It runs before wake_url and the
+  # caller's tab lookup, whose stale-record pruning would otherwise erase the record this refusal names. A deferred
+  # caller's message is recorded in wake.failed, since those callers discard this exit. A clean exit removes the record,
+  # so it is not refused here; only a recorded closed tab is.
+  # --allow-orphan arms it anyway, as does WS_WAKE_ALLOW_ORPHAN, which a bg run exports to carry the choice into its
+  # own exit wake.
+  if ! $allow_orphan && [ "${WS_WAKE_ALLOW_ORPHAN:-}" != 1 ]; then refuse_closed_wake_target "$SLUG" "$session" "$message"; fi
   # A url the caller named is pinned to this job; anything wake_url derives is only a default, resolved again at each
   # fire, because a sibling project's `ws oc` moves the one shared 2.x service between arming and firing.
   if [ -n "$url" ] || [ -n "${WS_WAKE_URL:-}" ]; then url_source="explicit"; fi
@@ -116,13 +142,16 @@ schedule() {
   tab_pid=$(oc_caller_tab_pid "$SLUG" 2>/dev/null) || tab_pid=""
   # The job also keeps the arming tab's identity even when no live record remains: a clean exit removes tab.<pid> and
   # tabs/<pid>.session, so the fire needs the pid from the job to know the tab that armed it has closed. The start time
-  # makes a reused pid read as a different tab.
+  # recorded when the tab was armed is what tells a reused pid from the original; only a caller with no recorded value
+  # falls back to ps, which cannot see that the pid now belongs to another process.
   armed_tab_pid="${WS_TAB_PID:-}"
   if [ -n "$armed_tab_pid" ]; then
-    armed_tab_started=$(ps -o lstart= -p "$armed_tab_pid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+    if [ -n "${WS_TAB_STARTED:-}" ]; then
+      armed_tab_started=$(tab_started_from_env "$WS_TAB_STARTED")
+    else
+      armed_tab_started=$(ps -o lstart= -p "$armed_tab_pid" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+    fi
   fi
-  [[ $session =~ ^ses_[A-Za-z0-9]+$ ]] || die "not a session id: $session (OpenCode's look like ses_...)"
-  [ -n "$message" ] || die "the message is empty"
   [[ $url =~ ^https?:// ]] || die "not an http(s) server: $url"
   [ -z "$at" ] || ! $chain || die "--at and --when-chain-stops exclude each other"
   if [ -n "$every" ] && $chain; then die "--every and --when-chain-stops exclude each other"; fi
@@ -373,7 +402,11 @@ fire() {
   armed_tab_pid=$(hold_field "$job" tab_pid); armed_tab_started=$(hold_field "$job" tab_started)
   if [ -z "$armed_tab_pid" ] && [ -n "${WS_TAB_PID:-}" ]; then
     armed_tab_pid="$WS_TAB_PID"
-    armed_tab_started=$(head -n1 "${WS_TAB_RUNS_ROOT:-$WS/runs}/$SLUG/tab.$armed_tab_pid" 2>/dev/null)
+    if [ -n "${WS_TAB_STARTED:-}" ]; then
+      armed_tab_started=$(tab_started_from_env "$WS_TAB_STARTED")
+    else
+      armed_tab_started=$(head -n1 "${WS_TAB_RUNS_ROOT:-$WS/runs}/$SLUG/tab.$armed_tab_pid" 2>/dev/null)
+    fi
   fi
   [ -z "$armed_tab_pid" ] || [ -n "${WS_TAB_PID:-}" ] || export WS_TAB_PID="$armed_tab_pid"
   # 2.x delivers through the session API only while the tab that armed the wake is still open, so a question the turn
@@ -593,7 +626,7 @@ show_failed() {
     return
   fi
   if [ -s "$FAILED" ]; then
-    awk -F'\t' '{printf "%s %s to %s at %s\n  why: %s\n  message: %s\n  resend: ws wake %s \"%s\"\n", $1, $2, $3, $4, $5, $6, $3, $6}' "$FAILED"
+    awk -F'\t' '{printf "%s %s to %s at %s\n  why: %s\n  message: %s\n  resend: ws wake %s --allow-orphan \"%s\"\n", $1, $2, $3, $4, $5, $6, $3, $6}' "$FAILED"
   else echo "no undelivered wake for $SLUG"; fi
 }
 

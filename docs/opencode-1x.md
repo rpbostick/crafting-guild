@@ -1,5 +1,8 @@
 # OpenCode 1.x instructions
 
+**Unsupported since 2026-12-07.** The client floor (`WS_MIN_OPENCODE`) is 2.4.5, so `ws doctor` refuses a
+1.x client; this page is kept as reference for the code path and for an older release.
+
 Read this when `WS_OPENCODE_LINE=1`, which `opencode --version` reports for the installed 1.19.1 line. The 2.x line is
 [opencode-2x.md](opencode-2x.md); the mechanisms behind these differences are in
 [opencode-orchestrator.md](opencode-orchestrator.md) and [opencode-2-api.md](opencode-2-api.md).

@@ -24,6 +24,11 @@ done
 pf="${1:?usage: opencode-builder.sh [flags] <prompt-file>}"
 for v in model budget config log title; do [ -n "${!v}" ] || die "--$v is required"; done
 [ -f "$config" ] || die "no OpenCode config $config"
+# The step cap is a count of step_finish records; 0 or unset leaves the run uncapped. Dispatch also refuses a bad
+# value, but a launcher run directly must not start a client it cannot stop.
+max_steps="${WS_MAX_STEPS:-0}"
+case "$max_steps" in ''|*[!0-9]*) die "WS_MAX_STEPS takes a whole number of steps, not '$max_steps'" ;; esac
+max_arg=(); [ "$max_steps" -gt 0 ] && max_arg=(--max-steps "$max_steps")
 # `opencode run`, then one free-text continue if the reply is not a valid result.
 # The version goes into the result line beside the model: a capability change is then traceable to an upgrade.
 WS_RUN_MODEL="$model"
@@ -36,7 +41,7 @@ t0=$(date +%s%3N)
 client_rc=""; client_args=()
 # The client's own exit status goes into the result line beside the run's cost and version: a plain run that exited
 # cleanly finished, whatever retries its events record, so plain-result can tell a recovered retry from a stop.
-finish() { python3 -I "$helper" result "$log" "$schema" "$budget" "$(( $(date +%s%3N) - t0 ))" ${plain_arg[@]+"${plain_arg[@]}"} ${client_args[@]+"${client_args[@]}"} "$@"; }
+finish() { python3 -I "$helper" result "$log" "$schema" "$budget" "$(( $(date +%s%3N) - t0 ))" ${plain_arg[@]+"${plain_arg[@]}"} ${client_args[@]+"${client_args[@]}"} ${max_arg[@]+"${max_arg[@]}"} "$@"; }
 WS_RUN_EVENTS="${log%.jsonl}.events.jsonl"; [ "$WS_RUN_EVENTS" = "$log" ] && WS_RUN_EVENTS="$log.events.jsonl"
 export WS_RUN_EVENTS
 : > "$WS_RUN_EVENTS" || die "cannot write the run events file $WS_RUN_EVENTS"
@@ -102,7 +107,10 @@ marker=$(run_marker_id)
 # A timeout or kill of this script ends the run the same way a normal exit does.
 trap 'if [ -n "$pid" ]; then stop_run "$pid" "$grace" opencode-builder "$marker"; fi; exit 143' TERM INT
 over() { python3 -I "$helper" over "$log" "$budget"; }
-# One OpenCode call with the budget watched across the whole log; stdin closed, or `opencode run` waits on it.
+# The watcher's marker names the limit it stopped for. A step stop must not earn the repair continue, or the cap
+# would buy one more client call after it fired.
+capped() { [ -f "$log.stop" ] && grep -q '"reason":"steps"' "$log.stop"; }
+# One OpenCode call with the budget and step cap watched across the whole log; stdin closed, or `opencode run` waits on it.
 run() {
   if [ "$line" = 2 ]; then
     # 2.x names the variant in the model reference and has no --variant flag.
@@ -115,7 +123,7 @@ run() {
     WS_RUN_ID="$marker" setsid "$ocbin" run "${varargs[@]}" --format json --model "$model" --title "$title" "$@" < /dev/null &
   fi
   pid=$!
-  python3 -I "$helper" watch "$log" "$budget" "$pid" & watcher=$!
+  python3 -I "$helper" watch "$log" "$budget" "$pid" "$max_steps" & watcher=$!
   wait "$pid"
   client_rc=$?
   client_args=(); [ -n "$client_rc" ] && client_args=(--client-exit "$client_rc")
@@ -125,12 +133,13 @@ run() {
   pid=""
 }
 
+rm -f "$log.stop" "$log.stop.tmp"
 opencode_prompt_args "$pf"
 run "${OPENCODE_PROMPT_ARGS[@]}"
-# A reply that is not a valid result gets one continue of the same session, unless the budget is spent. The marker
-# beside the log records that turn and its errors, so a repair-rate measurement counts repairs instead of guessing.
-# A plain run has no result to validate, so it ends when the model stops.
-if ! $plain && ! over && ! errs=$(python3 -I "$helper" check "$log" "$schema"); then
+# A reply that is not a valid result gets one continue of the same session, unless the budget is spent or the step
+# cap fired. The marker beside the log records that turn and its errors, so a repair-rate measurement counts repairs
+# instead of guessing. A plain run has no result to validate, so it ends when the model stops.
+if ! $plain && ! over && ! capped && ! errs=$(python3 -I "$helper" check "$log" "$schema"); then
   if sid=$(python3 -I "$helper" session "$log"); then
     printf '%s\t%s\n' "$(date '+%F %T %Z')" "${errs//$'\n'/; }" >> "${log}.repair"
     run --session "$sid" "Your last reply is not a valid JSON result. Errors:

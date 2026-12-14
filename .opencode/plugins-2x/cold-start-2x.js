@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -30,16 +29,17 @@ function memoryFailureNote(reason) {
   return `Memory unavailable (${String(reason).split("\n")[0]}); this session has no standing memory.`;
 }
 
-// A slug becomes a path component under runs/, so it is read the way reply-log-2x.js reads it and then checked.
-function readSlug(directory, pinned) {
+// A session records only for the project it is pinned to: an explicit options.slug, else WS_PROJECT. state/current is
+// a shared selection a `ws <slug>` can move from another tab, and reading it recorded a tab's id under whichever
+// project was selected last, where a wake by project then reached the wrong tab. A pin alone is not enough on 2.x: the
+// shared service carries whichever project last restarted it in WS_PROJECT, and a wake's `opencode run --server
+// --session` can resume a session from another project on that service, so the pin names the service's project, not
+// the session's. recordSession therefore also requires the tab identity the shared service is not given. A session
+// with no pin or no tab identity records nothing: a missing record only costs the fallback (and the peer-session name,
+// which scripts/lib.sh maps through runs/*/session.id), while a wrong one sends a wake to another tab.
+function readSlug(pinned) {
   if (pinned) return String(pinned).trim();
-  const fromEnv = (process.env.WS_PROJECT ?? "").trim();
-  if (fromEnv) return fromEnv;
-  try {
-    return readFileSync(join(directory, "state", "current"), "utf8").split("\n")[0].trim();
-  } catch {
-    return "";
-  }
+  return (process.env.WS_PROJECT ?? "").trim();
 }
 
 // Only the type line and the body matter here, and a plugin carries no YAML dependency, so frontmatter is read by line.
@@ -161,7 +161,7 @@ export default {
     const script = options.script ?? join(directory, "scripts", "cold-start.sh");
     const settings = options.settings ?? join(directory, "scripts", "memory-settings.sh");
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : BRIEF_TIMEOUT_MS;
-    const slug = chat ? "chat" : readSlug(directory, options.slug);
+    const slug = chat ? "chat" : readSlug(options.slug);
     // A bad slug costs the session only the session.id record: a broken selection must not also cost it the brief.
     if (slug && !SLUG.test(slug)) {
       console.error(`cold-start: project '${slug}' is not a usable slug; the session id was not recorded`);
@@ -196,16 +196,15 @@ export default {
 
     // `ws wake current` and `ws bg run --wake current` are the caller's own OPENCODE_SESSION_ID, which the client
     // exports into every command it runs; runs/<slug>/session.id is the fallback for a shell the client did not start
-    // (cron, a systemd unit, a terminal), or one it exported no id into. Two tabs on one project both write that file,
-    // so the last tab to record itself wins for a shell that carries no id. A tab started by `ws oc` or `ws chat`
-    // exports WS_TAB_PID to the TUI and its shells on every path; the plugin resolves its directory to that workspace
-    // on the private-server and chat paths, so it records the id beside the project file under tabs/<pid>.session,
-    // and `ws sessions` can map that live tab to its conversation while a fire can tell a closed tab from one that
-    // never had an identity. On the 2.x shared-service fallback the plugin runs in the detached service, whose cwd is
-    // the user home, so it writes no tabs/<pid>.session there; the launcher still identifies the tab to a wake, and
-    // `ws sessions --record <pid>` writes that mapping by hand (scripts/sessions-list.sh says so in its usage). An arm
-    // does not read that file for the session id: the caller's own id is already exact, while a fire reads it to
-    // decide the send. A missing project or runs directory skips the write: the session must start whatever this does.
+    // (cron, a systemd unit, a terminal), or one it exported no id into. Only a process that carries WS_TAB_PID
+    // records: `ws oc` and `ws chat` export it to their per-session servers, while the shared 2.x service is started
+    // with it cleared, so a session a wake resumes there from another project cannot write this project's record. The
+    // pin still chooses the project; the tab identity proves the session belongs to it. Two tabs on one project both
+    // write the file, so the last tab to record itself wins for a shell that carries no id. A tab's id is also written
+    // under tabs/<pid>.session, and `ws sessions` can map that live tab to its conversation while a fire can tell a
+    // closed tab from one that never had an identity. A missing project, tab identity or runs directory skips the
+    // write: the session must start whatever this does. A fire loses nothing from a skipped write, because its job
+    // already holds the session id; only a later `ws wake current` from a shell with no caller id loses the fallback.
     const tabPid = (process.env.WS_TAB_PID ?? "").trim();
     const usableTabPid = /^[0-9]+$/.test(tabPid) ? tabPid : "";
     if (tabPid && !usableTabPid) {
@@ -213,7 +212,7 @@ export default {
     }
     const recorded = new Set();
     const recordSession = async (sessionID) => {
-      if (!usableSlug || recorded.has(sessionID) || sessionID === "unknown") return;
+      if (!usableSlug || !usableTabPid || recorded.has(sessionID) || sessionID === "unknown") return;
       recorded.add(sessionID);
       const dir = join(directory, "runs", usableSlug);
       const writeAtomic = async (name, tempName) => {
@@ -225,13 +224,11 @@ export default {
           await rm(temp, { force: true }).catch(() => {});
         }
       };
-      if (usableTabPid) {
-        try {
-          await mkdir(join(dir, "tabs"), { recursive: true });
-          await writeAtomic(`tabs/${usableTabPid}.session`, `tabs/.${usableTabPid}.session.${process.pid}`);
-        } catch {
-          // The project record below is what a shell without the tab identity reads; a tab record is the extra.
-        }
+      try {
+        await mkdir(join(dir, "tabs"), { recursive: true });
+        await writeAtomic(`tabs/${usableTabPid}.session`, `tabs/.${usableTabPid}.session.${process.pid}`);
+      } catch {
+        // The project record below is what a shell without the tab identity reads; a tab record is the extra.
       }
       await writeAtomic("session.id", `.session.id.${process.pid}`);
     };

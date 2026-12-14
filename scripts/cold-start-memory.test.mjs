@@ -147,6 +147,18 @@ const absent = await load({ dir: "" });
 assert.match((await systemText(absent, "ses_norun")).join("\n"), /BRIEF-RUN/, "the brief still arrives without a runs directory");
 assert.equal(existsSync(join(work, "runs", "no-such-slug")), false, "no runs directory is created");
 assert.equal(readFileSync(join(runs, "session.id"), "utf8"), "ses_rec2\n", "another project's id is untouched");
+// A pin wins over state/current: the selected project's file is not this session's target.
+mkdirSync(join(work, "state"), { recursive: true });
+writeFileSync(join(work, "state", "current"), "state-slug\n");
+const selectedRuns = join(work, "runs", "state-slug");
+mkdirSync(selectedRuns, { recursive: true });
+writeFileSync(join(selectedRuns, "session.id"), "ses_owner\n");
+process.env.WS_PROJECT = "fixture-pinned";
+const pinnedRuns = join(work, "runs", "fixture-pinned");
+mkdirSync(pinnedRuns, { recursive: true });
+await systemText(await load({ dir: "" }), "ses_pinned");
+assert.equal(readFileSync(join(pinnedRuns, "session.id"), "utf8"), "ses_pinned\n", "a pinned session records its own project");
+assert.equal(readFileSync(join(selectedRuns, "session.id"), "utf8"), "ses_owner\n", "state/current's project keeps its own session id");
 delete process.env.WS_PROJECT;
 
 // A builder never loads it.

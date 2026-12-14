@@ -171,6 +171,8 @@ grep -qx "EnvironmentFile=$runs/chain-watch.env" "$service" \
   || fail "the unit does not carry the arm-time tab environment: $(cat "$service")"
 grep -qx "WS_TAB_PID=$armtabpid" "$runs/chain-watch.env" \
   || fail "the environment file does not name tab A: $(cat "$runs/chain-watch.env")"
+grep -qx "WS_TAB_STARTED=$(printf '%s' "$armtabstarted" | tr ' ' '_')" "$runs/chain-watch.env" \
+  || fail "the environment file does not carry tab A's start time: $(cat "$runs/chain-watch.env")"
 grep -qx "WS_TAB_SLUG=$slug" "$runs/chain-watch.env" \
   || fail "the environment file does not name the tab's project: $(cat "$runs/chain-watch.env")"
 grep -qx 'OPENCODE_SESSION_ID=ses_taba' "$runs/chain-watch.env" \
@@ -191,8 +193,10 @@ kill "$armtabpid" 2>/dev/null; wait "$armtabpid" 2>/dev/null
 rm -f "$runs/tab.$armtabpid" "$runs/tabs/$armtabpid.port" "$runs/tabs/$armtabpid.password"
 armtabpid=""
 
-# A tab that closes after the arm leaves its record and session id behind. The fired check must ignore both and wake
-# the project's fallback, not the conversation the closed tab had open.
+# A tab that closes after the arm leaves its record and session id behind. The fired check must deliver the stop to
+# the session that tab had open through the run send: the wake's job keeps the arming pid with no start time, so
+# fire_send chooses opencode run and the notice is acted on rather than only recorded in wake.failed. The project's
+# fallback session must not get it.
 printf 'ses_fallback\n' > "$runs/session.id"
 printf '7102\n' > "$runs/oc.port"
 ( umask 077; printf 'cw-fallback-pw\n' > "$runs/oc.password" )
@@ -202,7 +206,7 @@ printf '%s\n' "$armtabstarted" > "$runs/tab.$armtabpid"
 printf '7101\n' > "$runs/tabs/$armtabpid.port"
 ( umask 077; printf 'cw-dead-tab-pw\n' > "$runs/tabs/$armtabpid.password" )
 out=$(env -u WS_WAKE_URL -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
-  WS_OPENCODE_LINE=2 WS_WAKE_SEND=run WS_TAB_PID="$armtabpid" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_deadt \
+  WS_OPENCODE_LINE=2 WS_TAB_PID="$armtabpid" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_deadt \
   "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "arming from a tab that then closes failed: $out"
 grep -qx 'OPENCODE_SESSION_ID=ses_deadt' "$runs/chain-watch.env" \
   || fail "the closed tab's arm did not record its session: $(cat "$runs/chain-watch.env")"
@@ -210,23 +214,102 @@ kill "$armtabpid" 2>/dev/null; wait "$armtabpid" 2>/dev/null
 deadtabpid=$armtabpid; armtabpid=""
 printf 'stopped 12:25 step: the armed tab closed\n' > "$runs/chain.status"
 rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
-out=$(env -u WS_WAKE_URL -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
-  WS_OPENCODE_LINE=2 WS_WAKE_SEND=run "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
+out=$(env -u WS_WAKE_URL -u WS_WAKE_SEND -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID \
+  -u WS_WAKE_FALLBACK_PASSWORD WS_OPENCODE_LINE=2 WS_WAKE_ATTEMPTS=1 WS_WAKE_BACKSTOP=0 \
+  "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) \
   || fail "check after the armed tab closed failed: $out"
-grep -qx 'http://127.0.0.1:7102' "$log/opencode.args" \
-  || fail "the closed tab's port was used: $(cat "$log/opencode.args")"
-grep -qx 'ses_fallback' "$log/opencode.args" \
-  || fail "the fallback session was not woken: $(cat "$log/opencode.args")"
-grep -q 'ses_deadt' "$log/opencode.args" \
-  && fail "the closed tab's session was woken: $(cat "$log/opencode.args")"
-[ "$(cat "$log/opencode.password" 2>/dev/null)" = cw-fallback-pw ] \
-  || fail "the closed tab's password was used: '$(cat "$log/opencode.password" 2>/dev/null)'"
+grep -qx 'run' "$log/opencode.args" \
+  || fail "the closed tab's stop did not go through opencode run: $(cat "$log/opencode.args")"
+grep -qx 'ses_deadt' "$log/opencode.args" \
+  || fail "the closed tab's session was not woken: $(cat "$log/opencode.args")"
+grep -q 'ses_fallback' "$log/opencode.args" \
+  && fail "the project fallback session was woken: $(cat "$log/opencode.args")"
+grep -q 'Chain watchdog: stopped 12:25 step: the armed tab closed' "$log/opencode.args" \
+  || fail "the closed tab's stop message was not carried: $(cat "$log/opencode.args")"
+[ -s "$runs/chain.notified" ] || fail "the announced stop was not recorded in chain.notified"
 [ ! -e "$runs/tab.$deadtabpid" ] || fail "the stale tab record was kept"
-echo "chain-watch's fired check ignores a closed armed tab and wakes the project fallback ok"
+echo "chain-watch's fired check wakes the closed armed tab's own session through opencode run ok"
 rm -f "$runs/tab.$deadtabpid" "$runs/tabs/$deadtabpid.port" "$runs/tabs/$deadtabpid.password"
 printf 'ses_abc123\n' > "$runs/session.id"
 printf '4097\n' > "$runs/oc.port"
 rm -f "$runs/oc.password" "$runs/chain.status" "$runs/chain.notified"
+
+# A pid reused after the arm: the arm records tab.<pid>'s start time beside the pid, and the check carries it into the
+# wake's job even after it prunes the stale record. A pid cannot be forced to be reused here, so a live stand-in takes
+# the pid slot and the stale record keeps the arm-time start; that is what ps shows after a reuse. Without the recorded
+# start the live stand-in reads as the armed tab and the stop posts to the session API instead of opencode run.
+sleep 30 & reuse_arm=$!
+reuse_arm_started=$(ps -o lstart= -p "$reuse_arm" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$reuse_arm_started" > "$runs/tab.$reuse_arm"
+printf '7101\n' > "$runs/tabs/$reuse_arm.port"
+( umask 077; printf 'cw-reused-pw\n' > "$runs/tabs/$reuse_arm.password" )
+printf 'ses_reused\n' > "$runs/session.id"
+printf '{"url":"http://127.0.0.1:1","password":"cw-reused-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
+out=$(env -u WS_WAKE_URL -u WS_WAKE_SEND -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
+  WS_OPENCODE_LINE=2 WS_TAB_PID="$reuse_arm" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_reused \
+  "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "arming from the tab whose pid is later reused failed: $out"
+grep -qx "WS_TAB_STARTED=$(printf '%s' "$reuse_arm_started" | tr ' ' '_')" "$runs/chain-watch.env" \
+  || fail "the arm did not record the tab's start time: $(cat "$runs/chain-watch.env")"
+kill "$reuse_arm" 2>/dev/null; wait "$reuse_arm" 2>/dev/null
+sleep 1  # ps's lstart has one-second resolution, so the stand-in must start in a later second
+sleep 30 & reuse_live=$!
+reuse_now=$(ps -o lstart= -p "$reuse_live" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+[ "$reuse_now" != "$reuse_arm_started" ] || fail "the reused-pid fixture's start time did not differ"
+# The pid slot now holds a different process, and the stale record still carries the arm-time start.
+printf '%s\n' "$reuse_arm_started" > "$runs/tab.$reuse_live"
+sed -i "s/^WS_TAB_PID=.*/WS_TAB_PID=$reuse_live/" "$runs/chain-watch.env"
+printf 'stopped 12:27 step: the armed pid was reused\n' > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
+out=$(env -u WS_WAKE_URL -u WS_WAKE_SEND -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID \
+  -u WS_WAKE_FALLBACK_PASSWORD WS_OPENCODE_LINE=2 WS_WAKE_ATTEMPTS=1 WS_WAKE_BACKSTOP=0 \
+  "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) || fail "check after the armed pid was reused failed: $out"
+grep -qx 'run' "$log/opencode.args" \
+  || fail "the reused pid's stop did not go through opencode run: $(cat "$log/opencode.args" 2>/dev/null)"
+grep -qx 'ses_reused' "$log/opencode.args" \
+  || fail "the reused pid's session was not woken: $(cat "$log/opencode.args" 2>/dev/null)"
+echo "chain-watch's stop after the armed pid was reused goes through opencode run ok"
+kill "$reuse_live" 2>/dev/null; wait "$reuse_live" 2>/dev/null
+rm -f "$runs/tab.$reuse_live" "$runs/tabs/$reuse_arm.port" "$runs/tabs/$reuse_arm.password" \
+  "$runs/chain.status" "$runs/chain.notified"
+
+# A clean exit removes tab.<pid> and tabs/<pid>.session, leaving runs/<slug>/session.id as the only trace. The arm still
+# recorded the pid and its start time, so a pid the system has since reused (a live stand-in here) cannot make the
+# closed tab read as open: the stop takes the run send to the tab's session, not the project's fallback session. The
+# same stand-in limitation as the case above applies: a pid cannot be forced to be reused on this machine.
+sleep 30 & clean_arm=$!
+clean_arm_started=$(ps -o lstart= -p "$clean_arm" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+printf '%s\n' "$clean_arm_started" > "$runs/tab.$clean_arm"
+printf '7101\n' > "$runs/tabs/$clean_arm.port"
+( umask 077; printf 'cw-clean-pw\n' > "$runs/tabs/$clean_arm.password" )
+printf 'ses_clean\n' > "$runs/session.id"
+printf '{"url":"http://127.0.0.1:1","password":"cw-clean-pw","pid":4243}\n' > "$XDG_STATE_HOME/opencode/service.json"
+out=$(env -u WS_WAKE_URL -u WS_WAKE_SEND -u OPENCODE_SESSION_ID -u WS_WAKE_FALLBACK_PASSWORD \
+  WS_OPENCODE_LINE=2 WS_TAB_PID="$clean_arm" WS_TAB_SLUG="$slug" OPENCODE_SESSION_ID=ses_clean \
+  "$WS/scripts/chain-watch.sh" --project "$slug" --arm 2>&1) || fail "arming from the tab that exits cleanly failed: $out"
+kill "$clean_arm" 2>/dev/null; wait "$clean_arm" 2>/dev/null
+sleep 1  # ps's lstart has one-second resolution, so the stand-in must start in a later second
+sleep 30 & clean_live=$!
+clean_now=$(ps -o lstart= -p "$clean_live" 2>/dev/null | sed 's/^ *//;s/  */ /g')
+[ "$clean_now" != "$clean_arm_started" ] || fail "the clean-exit fixture's start time did not differ"
+# The clean exit leaves only session.id; the stand-in process is not a tab and has no record of its own.
+rm -f "$runs/tab.$clean_arm" "$runs/tabs/$clean_arm.port" "$runs/tabs/$clean_arm.password"
+sed -i "s/^WS_TAB_PID=.*/WS_TAB_PID=$clean_live/" "$runs/chain-watch.env"
+printf 'ses_fallback\n' > "$runs/session.id"
+printf 'stopped 12:28 step: the armed tab exited cleanly\n' > "$runs/chain.status"
+rm -f "$runs/chain.notified" "$log/opencode.args" "$log/opencode.password"
+out=$(env -u WS_WAKE_URL -u WS_WAKE_SEND -u WS_TAB_PID -u WS_TAB_SLUG -u OPENCODE_SESSION_ID \
+  -u WS_WAKE_FALLBACK_PASSWORD WS_OPENCODE_LINE=2 WS_WAKE_ATTEMPTS=1 WS_WAKE_BACKSTOP=0 \
+  "$WS/scripts/chain-watch.sh" --project "$slug" 2>&1) || fail "check after the armed tab exited cleanly failed: $out"
+grep -qx 'run' "$log/opencode.args" \
+  || fail "the clean exit's stop did not go through opencode run: $(cat "$log/opencode.args" 2>/dev/null)"
+grep -qx 'ses_clean' "$log/opencode.args" \
+  || fail "the clean exit's session was not woken: $(cat "$log/opencode.args" 2>/dev/null)"
+grep -q 'ses_fallback' "$log/opencode.args" \
+  && fail "the project fallback session was woken after the clean exit: $(cat "$log/opencode.args" 2>/dev/null)"
+echo "chain-watch's stop after a clean tab exit goes through opencode run to that tab's session ok"
+kill "$clean_live" 2>/dev/null; wait "$clean_live" 2>/dev/null
+rm -f "$runs/tab.$clean_live" "$runs/chain.status" "$runs/chain.notified"
+printf 'ses_abc123\n' > "$runs/session.id"
 
 # No state file and no password variable: nothing to carry. The arm still succeeds and the unit names no environment
 # file, so a watchdog on a service with authentication off keeps firing.

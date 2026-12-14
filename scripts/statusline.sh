@@ -14,7 +14,7 @@ for pidf in "$RUNS"/*.pid; do
   pid_file_alive "$pidf" || continue
   el=$(( now - $(stat -c %Y "$pidf") ))
   last=$(stat -c %Y "$RUNS/$n.jsonl" 2>/dev/null || echo "$now"); idle=$(( now - last ))
-  calls=$(grep -o '"type":"tool_use"' "$RUNS/$n.jsonl" 2>/dev/null | wc -l)
+  calls=$(grep -oE '"type": *"tool_use"' "$RUNS/$n.jsonl" 2>/dev/null | wc -l)
   budget=$(sed -n 's/^budget=//p' "$RUNS/$n.task.txt" 2>/dev/null)
   out+=("▶ $n $((el/60))m$(printf '%02d' $((el%60)))s · $calls calls · quiet ${idle}s${budget:+ · \$$budget cap}")
 done

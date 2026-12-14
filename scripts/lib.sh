@@ -1109,6 +1109,11 @@ record_tab() { # <slug>
   fi
   return 0
 }
+# The tab start time as `ps -o lstart=` prints it has spaces, which a systemd EnvironmentFile cannot hold unquoted.
+# WS_TAB_STARTED carries it with underscores instead, and the consumer converts it back. A lstart has no underscore,
+# so the mapping is reversible; a value already free of spaces (a raw lstart passed in as a stand-in) is unchanged.
+tab_started_to_env() { printf '%s' "$1" | tr ' ' '_'; }
+tab_started_from_env() { printf '%s' "$1" | tr '_' ' '; }
 # One line per live tab recorded for <slug>: "pid<TAB>started". A record counts only while /proc/<pid> exists, its
 # state is not a zombie, and its start time is the one written, so a pid another process has since taken is not this
 # tab. Every record that fails one of those is deleted, so a stale record never refuses a launch. A name that is not
@@ -1116,9 +1121,10 @@ record_tab() { # <slug>
 # The start-time compare uses the local time `ps` prints: after a change of time zone or locale the same process
 # prints a different string, so its record reads as taken and is dropped. That costs the guard, never a launch.
 # Deliberate: a /proc or `ps` failure prints nothing and deletes only on a definite answer, because this guards a
-# launch and must not block one.
-oc_live_tabs() { # <slug>
-  local slug="$1" file pid recorded state started
+# launch and must not block one. A second argument keeps the stale records it would otherwise delete: the wake arm
+# check reads a record before deciding to refuse it, so that read must not erase the evidence.
+oc_live_tabs() { # <slug> [keep]
+  local slug="$1" keep="${2:-}" file pid recorded state started
   for file in "$WS_TAB_RUNS_ROOT/$slug"/tab.*; do
     [ -f "$file" ] || continue
     pid="${file##*/tab.}"
@@ -1137,7 +1143,7 @@ oc_live_tabs() { # <slug>
           fi ;;
       esac
     fi
-    rm -f "$file"
+    [ -n "$keep" ] || rm -f "$file"
   done
 }
 # True while <pid> is a live tab recorded for <slug>. It reads the same records as oc_live_tabs, so the pid and its
@@ -1158,6 +1164,70 @@ oc_caller_tab_pid() { # <slug>
   local pid="${WS_TAB_PID:-}"
   oc_tab_live "$1" "$pid" || return 1
   printf '%s\n' "$pid"
+}
+# Prints the pid of a tab record that names <session> but whose tab is no longer live; a live record for the same
+# session wins, so a rebuilt tab is not refused because an older record is stale. It reads the same records and the
+# same pid/start-time match as oc_live_tabs, with keep so the read leaves the record for the refusal to name.
+# A session with no record at all prints nothing and returns 1: a client started outside ws oc leaves no record, and
+# treating that as closed would refuse a working setup. A clean exit also leaves none, so this cannot refuse it.
+oc_closed_tab_pid() { # <slug> <session>
+  local slug="$1" session="$2" file pid tabs="" named=() dead=""
+  for file in "$WS_TAB_RUNS_ROOT/$slug"/tab.*; do
+    [ -f "$file" ] || continue
+    pid="${file##*/tab.}"
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ "$(head -n1 "$WS_TAB_RUNS_ROOT/$slug/tabs/$pid.session" 2>/dev/null)" = "$session" ] || continue
+    named+=("$pid")
+  done
+  [ "${#named[@]}" -gt 0 ] || return 1
+  tabs=$(oc_live_tabs "$slug" keep)
+  for pid in "${named[@]}"; do
+    case $'\n'"$tabs"$'\n' in
+      *$'\n'"$pid"$'\t'*) return 1 ;;
+      *) [ -n "$dead" ] || dead="$pid" ;;
+    esac
+  done
+  [ -n "$dead" ] || return 1
+  printf '%s\n' "$dead"
+}
+# Appends a refused arm to runs/<slug>/wake.failed in the same shape fail_delivery writes (time, id, session, url,
+# reason, message), so `ws wake failed` and cold start read it without a special case. It takes the same lock, since a
+# concurrent delivery can write the file too.
+record_refused_wake() { # <slug> <session> <reason> <message>
+  local dir="$WS/runs/$1"
+  if ! (
+    flock 9
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(now_local)" refused "$2" "-" \
+      "$(printf '%s' "$3" | tr '\n\r\t' '   ')" "$(printf '%s' "$4" | tr '\n\r\t' '   ')" >> "$dir/wake.failed"
+  ) 9>>"$dir/wake.failed.lock"; then
+    note "could not record the refused wake in runs/$1/wake.failed"
+  fi
+}
+# Refuses (exit 3) an arm to <session> when a tab record names it and its tab is closed, so a wake does not fire into
+# a conversation no client renders. A shell whose client exported this session as its own and whose tab is live is not
+# refused: --wake current from that tab must keep working even if an older record for the same session is stale, or
+# its tab has not written the session mapping yet.
+# A deferred caller (a bg exit notice, a watch, an ask, a chain watchdog) discards stderr and keeps its own exit code,
+# so a bare exit 3 would drop the notice silently. When <message> is given, the refusal also records it in wake.failed,
+# where cold start names it and `ws wake failed` offers the resend. A launch-time check (ws bg run before the command
+# starts) passes no message: it refuses in front of the user and there is no notice to record.
+# Only a tab record that names the session is read. A clean exit removes tab.<pid> and tabs/<pid>.session and leaves
+# runs/<slug>/session.id as the only trace; that file also names a session started outside ws oc, so the two cannot be
+# told apart and this does not refuse a clean exit. Deliberate: refusing every session.id match would refuse a session
+# that never had a tab. The caller names --allow-orphan at the arm site; WS_WAKE_ALLOW_ORPHAN carries that choice into
+# a bg job's own exit wake.
+refuse_closed_wake_target() { # <slug> <session> [message]
+  local slug="$1" session="$2" message="${3:-}" pid caller="${WS_TAB_PID:-}" reason
+  pid=$(oc_closed_tab_pid "$slug" "$session") || return 0
+  if [ -n "$caller" ] && [ "${OPENCODE_SESSION_ID:-}" = "$session" ]; then
+    case $'\n'"$(oc_live_tabs "$slug" keep)"$'\n' in
+      *$'\n'"$caller"$'\t'*) return 0 ;;
+    esac
+  fi
+  reason="$session has no live tab: its tab record (pid $pid) is gone or its pid now belongs to another process; pass --allow-orphan to arm it anyway"
+  [ -z "$message" ] || record_refused_wake "$slug" "$session" "$reason" "$message"
+  echo "ws: $reason" >&2
+  exit 3
 }
 # One line per live tab recorded for every registered project other than <slug>, plus the chat tab, as
 # "project<TAB>pid<TAB>started". The 2.x launchers refuse a second 2.x session while any of these is live, because
@@ -1201,7 +1271,8 @@ load_project() {
 # OpenCode 2.x exports its own session id as OPENCODE_SESSION_ID into every command it runs (measured on 2.2.7), so
 # the calling shell knows the tab it was typed in. A shell the client did not start (cron, a systemd unit, a plain
 # terminal), or a line that exports no id, falls back to runs/<slug>/session.id, which the cold-start plugin writes
-# and the last tab to record itself overwrote.
+# only for a session pinned to this project by WS_PROJECT or options.slug, and the last tab to record itself overwrote.
+# A caller with no exported id and no record dies here with "no recorded session id".
 wake_session() {
   local session="$1" file="$RUNS/session.id"
   if [ "$session" = current ]; then

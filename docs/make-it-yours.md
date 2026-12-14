@@ -52,7 +52,9 @@ Crafting Guild is meant to be reshaped: the model, the client, the review rules,
 
 - **Files:** the corpus is `plans/<slug>/bench/`: each task as first dispatched, plus `corpus.tsv`. `scripts/bench.sh` runs it and `scripts/bench.py` writes the tables.
 - **An arm** is one builder instruction source (`HEAD`, or a directory holding `agents/builder.md` and the builder lessons) plus its agent, model and sampling, named with `--arm label=...`. **The plain arm** passes `--plain`, which dispatches with no result contract (no schema, no checked claims) and, unless `--review` says otherwise, no review, so it measures the model with the harness's contract and gate removed.
+- **The brief:** a directory arm may also carry `plans/<slug>/bench/<task>.md`, and a bench then compares the arm's brief with the workspace's. A run's done-when rate is scored against the brief that run dispatched, so a brief-shape arm is compared on its own terms.
 - **Half-changed:** a task whose file names no base commit is dispatched from `main`; the record `bench add` writes carries the baseline numbers, so a corpus built by hand still runs but has nothing to compare against. A stopped bench resumes from `runs/<slug>/bench/runs.tsv`.
+- **Step cap:** `--arm label=ref,steps=N` stops that arm's builder at N steps; the switch is arm-only and off by default, so an arm that does not set it inherits whatever `WS_MAX_STEPS` the bench's environment carries, and runs uncapped when that is empty.
 - **Check:** `ws bench run <slug> --arm main=main --dry-run` lists, for each task, arm and trial, the dispatch it would make and writes nothing; `--arm` is required, because a bench compares at least one set of builder instructions. `bash scripts/selftest.sh` runs the bench cases.
 
 ## Publish your own release

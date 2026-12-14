@@ -4,7 +4,7 @@
 # graded on its tests, its done-when (a plain run answers none, so its row keeps no done-when count) and a blind
 # review (or none, --review none), with its cost beside them.
 # Usage: bench.sh [--project slug] add <name>...
-#        bench.sh run <slug> --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode]
+#        bench.sh run <slug> --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N] --arm ... [--review none|claude|opencode]
 #                     [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...]
 #        bench.sh score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE]
 #                     [--task NAME] [--arm LABEL] [--trial N] [--base REF]
@@ -194,6 +194,7 @@ wait_for_allowance() { # <provider/model, or empty>
 # appended, so the arm's setting wins over one the corpus recorded.
 run_flags() {
   local -a kept=(); local k
+  # ARM_STEPS is passed to dispatch as WS_MAX_STEPS in start_run, not as a flag: the environment is the cap's surface.
   set -f; eval "fl=( $(corpus_field "$task" flags) )"; set +f
   if [ -n "${ARM_AGENT[$arm]}${ARM_MODEL[$arm]}" ]; then
     for ((k = 0; k < ${#fl[@]}; k++)); do if [ "${fl[$k]}" = --model ]; then k=$((k + 1)); else kept+=("${fl[$k]}"); fi; done
@@ -206,8 +207,25 @@ run_flags() {
   [ -n "${ARM_EFFORT[$arm]:-}" ] && fl+=(--effort "${ARM_EFFORT[$arm]}")
 }
 
+# The brief one run dispatches. A directory arm may carry its own copy of the corpus task at
+# plans/<slug>/bench/<task>.md; when it carries the bench directory but not that file, the arm is half-copied and the
+# bench refuses rather than measuring the workspace's brief in its place. A git-ref arm writes only agents/ and
+# lessons/, so it has no plans tree and gets the workspace's brief. Args: <arm directory, empty for a git-ref arm> <task>.
+# Its callers print the path with the workspace prefix stripped: a bench log can be committed by a test tree, and a
+# home path in one fails the release audit.
+bench_task_path() { # <dir> <task> -> prints the task file
+  local dir="$1" task="$2" own="$1/plans/$SLUG/bench/$2.md"
+  if [ -n "$dir" ] && [ -f "$own" ]; then printf '%s\n' "$own"; return 0; fi
+  if [ -n "$dir" ] && [ -d "$dir/plans/$SLUG/bench" ]; then
+    die "arm brief missing: ${own#"$WS"/} (the arm carries plans/$SLUG/bench/ but not $task.md); refusing to measure the workspace's brief in its place"
+  fi
+  printf '%s\n' "$WS/plans/$SLUG/bench/$task.md"
+}
+
 # Dispatch run_one's $run from the base commit, discarding any earlier attempt's worktree, branch and result.
 start_run() {
+  local -a stepenv=()
+  local task_path
   [ -d "$wt" ] && git -C "$PROJECT_PATH" worktree remove --force "$wt"
   git -C "$PROJECT_PATH" branch -q -D "$(branch_of "$run")" 2>/dev/null
   rm -f "$RUNS/$run.result.txt"
@@ -215,9 +233,11 @@ start_run() {
   wait_for_merges
   run_flags
   wait_for_allowance "$(replay_model "${fl[@]}")" || return 1
+  [ -n "${ARM_STEPS[$arm]:-}" ] && stepenv=(env "WS_MAX_STEPS=${ARM_STEPS[$arm]}")
+  task_path=$(bench_task_path "$dir" "$task") || return 1
   # The corpus holds each task as first dispatched, so an entry that was ungranted then must not drop the arm now:
   # replaying it is the deliberate exception dispatch's --allow-refused records.
-  "$WS/scripts/dispatch.sh" --project "$SLUG" "${fl[@]}" ${plain_flag:+"$plain_flag"} --budget "$budget" --base "$base" --instructions "$dir" --allow-refused "a replay of the task as first dispatched" "$run" "$WS/plans/$SLUG/bench/$task.md" >> "$log" 2>&1 \
+  ${stepenv[@]+"${stepenv[@]}"} "$WS/scripts/dispatch.sh" --project "$SLUG" "${fl[@]}" ${plain_flag:+"$plain_flag"} --budget "$budget" --base "$base" --instructions "$dir" --allow-refused "a replay of the task as first dispatched" "$run" "$task_path" >> "$log" 2>&1 \
     || { echo "bench: dispatch of $run failed; see runs/$SLUG/bench/logs/$run.log"; return 1; }
 }
 
@@ -254,8 +274,9 @@ drop_replay() {
 # One replay: dispatch under the opaque name, wait, fail it if it committed nothing, review (blind: the reviewer sees
 # the run name only), test the tip in the worktree, record, then remove the worktree and branch and keep the evidence.
 run_one() { # <task> <arm> <trial>
-  local task="$1" arm="$2" trial="$3" got run state wt log base budget mins dir tests rc ep wake review teeth="" limits=0 agent model stale_rc; local -a fl review_args=()
+  local task="$1" arm="$2" trial="$3" got run state wt log base budget mins dir task_path tests rc ep wake review teeth="" limits=0 agent model stale_rc; local -a fl review_args=()
   base=$(corpus_field "$task" base); budget=$(corpus_field "$task" budget); dir="$BENCH/arms/$arm"
+  task_path=$(bench_task_path "$dir" "$task") || return 1
   got=$(python3 "$PY" runs-get "$TSV" "$task" "$arm" "$trial"); run="${got%%$'\t'*}"; state="${got#*$'\t'}"
   [ "$state" = "done" ] && return 0
   if [ -z "$got" ]; then
@@ -263,7 +284,7 @@ run_one() { # <task> <arm> <trial>
     python3 "$PY" runs-start "$TSV" "$run" "$task" "$arm" "$trial" "$base" || return 1
   fi
   wt="$(worktree_dir "$run")"; log="$BENCH/logs/$run.log"; mkdir -p "$BENCH/logs"
-  echo "bench: $run is $task, arm $arm, trial $trial (log runs/$SLUG/bench/logs/$run.log)"
+  echo "bench: $run is $task, brief ${task_path#"$WS"/}, arm $arm, trial $trial (log runs/$SLUG/bench/logs/$run.log)"
   if pid_file_alive "$RUNS/$run.pid"; then echo "bench: $run is still running; waiting for it"
   elif [ -d "$wt" ] && [ -f "$RUNS/$run.result.txt" ]; then resume_run "$run"
   else
@@ -308,7 +329,7 @@ run_one() { # <task> <arm> <trial>
     "$WS/scripts/review.sh" --project "$SLUG" ${review_args[@]+"${review_args[@]}"} "$run" >> "$log" 2>&1
   fi
   if "$WS/scripts/merge.sh" --project "$SLUG" --test-only "$run" >> "$log" 2>&1; then tests=pass; else tests=fail; fi
-  python3 "$PY" runs-finish "$TSV" "$run" "$tests" "$RUNS/$run.result.txt" "$review" "$RUNS/$run.jsonl" "$WS/plans/$SLUG/bench/$task.md" "$teeth" || return 1
+  python3 "$PY" runs-finish "$TSV" "$run" "$tests" "$RUNS/$run.result.txt" "$review" "$RUNS/$run.jsonl" "$task_path" "$teeth" || return 1
   keep_evidence
   # A research run leaves its audit manifest (and often a workbook dump) in .ws-evidence, which is now beside the
   # row; score it there. A code run has neither, so its research columns stay empty rather than reading as zeros.
@@ -367,16 +388,16 @@ arm_copy_complete() { # <copy> <dir|ref>
 # An arm's instructions as a directory dispatch --instructions reads. A git ref is written out from the arm repo at
 # the commit arms.tsv holds for it; a directory is used as it is, looked up in the caller's directory first and then in
 # the workspace (a bench started by `ws bg run` runs from runs/<slug>). Trailing ,agent=<claude|opencode>,
-# ,model=<id>, ,temp=<T>, ,top_p=<P> and ,effort=<E> choose the builder, its sampling and its model variant; without
-# them the arm runs as dispatch decides (Claude unless WS_AGENT says otherwise). arms.tsv: label, spec, resolved ref,
-# agent, model, temp, top_p, effort; a row from before arms had an agent has three fields and is read as agent claude
-# with the default model and no sampling, one from before effort as having none. The spec is kept as it was given, so a
-# resumed bench compares like with like.
-resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]> <dry> -> sets ARM_DIR, ARM_AGENT, ARM_MODEL, ARM_TEMP, ARM_TOP_P, ARM_EFFORT [label], prints a description
-  local label="${1%%=*}" spec="${1#*=}" dry="$2" kept sha f agent="" model="" temperature="" top_p="" effort="" key was want kept_temp kept_top kept_effort specdir="" relative="" repoword=workspace arm_kind=ref
-  [ "$label" != "$1" ] && [ -n "$label" ] && [ -n "$spec" ] || die "an arm is <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E], not '$1'"
+# ,model=<id>, ,temp=<T>, ,top_p=<P>, ,effort=<E> and ,steps=<N> choose the builder, its sampling, its model variant
+# and its step cap; without them the arm runs as dispatch decides (Claude unless WS_AGENT says otherwise). arms.tsv:
+# label, spec, resolved ref, agent, model, temp, top_p, effort, steps; a row from before arms had an agent has three
+# fields and is read as agent claude with the default model and no sampling, one from before effort as having none, and
+# one from before steps as uncapped. The spec is kept as it was given, so a resumed bench compares like with like.
+resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N]> <dry> -> sets ARM_DIR, ARM_AGENT, ARM_MODEL, ARM_TEMP, ARM_TOP_P, ARM_EFFORT, ARM_STEPS [label], prints a description
+  local label="${1%%=*}" spec="${1#*=}" dry="$2" kept sha f agent="" model="" temperature="" top_p="" effort="" steps="" key was want kept_temp kept_top kept_effort kept_steps specdir="" relative="" repoword=workspace arm_kind=ref
+  [ "$label" != "$1" ] && [ -n "$label" ] && [ -n "$spec" ] || die "an arm is <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N], not '$1'"
   case "$label" in *[!A-Za-z0-9._-]*) die "bad arm label '$label'" ;; recorded) die "the arm label 'recorded' is the recorded baseline (report --baseline recorded); use another" ;; esac
-  while [[ "$spec" =~ ^(.+),(agent|model|temp|top_p|effort)=([^,]*)$ ]]; do
+  while [[ "$spec" =~ ^(.+),(agent|model|temp|top_p|effort|steps)=([^,]*)$ ]]; do
     spec="${BASH_REMATCH[1]}"; key="${BASH_REMATCH[2]}"
     [ -n "${BASH_REMATCH[3]}" ] || die "arm $label: $key= is empty"
     case "$key" in
@@ -385,19 +406,24 @@ resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]>
       temp) [ -z "$temperature" ] || die "arm $label: temp= given twice"; temperature="${BASH_REMATCH[3]}" ;;
       top_p) [ -z "$top_p" ] || die "arm $label: top_p= given twice"; top_p="${BASH_REMATCH[3]}" ;;
       effort) [ -z "$effort" ] || die "arm $label: effort= given twice"; effort="${BASH_REMATCH[3]}" ;;
+      steps) [ -z "$steps" ] || die "arm $label: steps= given twice"; steps="${BASH_REMATCH[3]}" ;;
     esac
   done
   [ -z "$temperature" ] || sampling_temperature "arm $label: temp=" "$temperature"
   [ -z "$top_p" ] || sampling_top_p "arm $label: top_p=" "$top_p"
+  if [ -n "$steps" ]; then
+    case "$steps" in *[!0-9]*) die "arm $label: steps= takes a whole number, not '$steps'" ;; esac
+    [ "$steps" -gt 0 ] || die "arm $label: steps= must be positive; leave it off for an uncapped arm"
+  fi
   case "${agent:-claude}" in claude|opencode) ;; *) die "arm $label: unknown agent '$agent' (claude or opencode)" ;; esac
-  ARM_AGENT[$label]="$agent"; ARM_MODEL[$label]="$model"; ARM_TEMP[$label]="$temperature"; ARM_TOP_P[$label]="$top_p"; ARM_EFFORT[$label]="$effort"
+  ARM_AGENT[$label]="$agent"; ARM_MODEL[$label]="$model"; ARM_TEMP[$label]="$temperature"; ARM_TOP_P[$label]="$top_p"; ARM_EFFORT[$label]="$effort"; ARM_STEPS[$label]="$steps"
   kept=$(awk -F'\t' -v l="$label" '$1==l' "$BENCH/arms.tsv" 2>/dev/null)
   if [ -n "$kept" ]; then
     was="$(cut -f2 <<< "$kept") agent=$(cut -f4 -s <<< "$kept") model=$(cut -f5 -s <<< "$kept")"
     want="$spec agent=$agent model=$model"
-    kept_temp=$(cut -f6 -s <<< "$kept"); kept_top=$(cut -f7 -s <<< "$kept"); kept_effort=$(cut -f8 -s <<< "$kept")
-    # Sampling and effort join the comparison only when either side sets them, so a row from before they existed
-    # still reads the same arm.
+    kept_temp=$(cut -f6 -s <<< "$kept"); kept_top=$(cut -f7 -s <<< "$kept"); kept_effort=$(cut -f8 -s <<< "$kept"); kept_steps=$(cut -f9 -s <<< "$kept")
+    # Sampling, effort and steps join the comparison only when either side sets them, so a row from before they
+    # existed still reads the same arm.
     if [ -n "$temperature$top_p$kept_temp$kept_top" ]; then
       was+=" temp=$kept_temp top_p=$kept_top"
       want+=" temp=$temperature top_p=$top_p"
@@ -405,6 +431,10 @@ resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]>
     if [ -n "$effort$kept_effort" ]; then
       was+=" effort=$kept_effort"
       want+=" effort=$effort"
+    fi
+    if [ -n "$steps$kept_steps" ]; then
+      was+=" steps=$kept_steps"
+      want+=" steps=$steps"
     fi
     [ "$was" = "$want" ] || die "arm $label was $was in earlier runs, not $want; use another label"
   fi
@@ -425,12 +455,12 @@ resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]>
   if [ -n "$specdir" ]; then
     [ -f "$specdir/agents/builder.md" ] || [ -f "$specdir/lessons/builder.md" ] || die "arm $label: $spec has neither agents/builder.md nor lessons/builder.md"
     ARM_DIR[$label]="$specdir"
-    echo "arm $label: directory $specdir${relative:+ (relative to $relative)}${agent:+, agent $agent}${model:+, model $model}${temperature:+, temp $temperature}${top_p:+, top_p $top_p}${effort:+, effort $effort}"
+    echo "arm $label: directory $specdir${relative:+ (relative to $relative)}${agent:+, agent $agent}${model:+, model $model}${temperature:+, temp $temperature}${top_p:+, top_p $top_p}${effort:+, effort $effort}${steps:+, steps $steps}"
     $dry && return 0
     # Dispatch reads a copy under arms/, taken at the first run: later edits to the directory do not reach a resumed bench.
     [ -n "$kept" ] && [ -d "$BENCH/arms/$label" ] && return 0
     copy_arm "$label" "$specdir" ""
-    [ -n "$kept" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$spec" "${ARM_DIR[$label]}" "$agent" "$model" "$temperature" "$top_p" "$effort" >> "$BENCH/arms.tsv"
+    [ -n "$kept" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$spec" "${ARM_DIR[$label]}" "$agent" "$model" "$temperature" "$top_p" "$effort" "$steps" >> "$BENCH/arms.tsv"
     return 0
   fi
   if [ -n "$kept" ]; then sha=$(cut -f3 <<< "$kept"); else
@@ -444,11 +474,11 @@ resolve_arm() { # <label=spec[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]>
   # The message names no absolute path: a bench's log can be committed by a test tree, and a home path in one fails
   # the release audit.
   [ "$ARM_REPO" = "$WS" ] || repoword="arm lib"
-  echo "arm $label: $repoword $spec at $(git -C "$ARM_REPO" rev-parse --short "$sha")${agent:+, agent $agent}${model:+, model $model}${temperature:+, temp $temperature}${top_p:+, top_p $top_p}${effort:+, effort $effort}"
+  echo "arm $label: $repoword $spec at $(git -C "$ARM_REPO" rev-parse --short "$sha")${agent:+, agent $agent}${model:+, model $model}${temperature:+, temp $temperature}${top_p:+, top_p $top_p}${effort:+, effort $effort}${steps:+, steps $steps}"
   $dry && return 0
   [ -n "$kept" ] && [ -d "$BENCH/arms/$label" ] && return 0
   copy_arm "$label" "" "$sha"
-  [ -n "$kept" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$spec" "$sha" "$agent" "$model" "$temperature" "$top_p" "$effort" >> "$BENCH/arms.tsv"
+  [ -n "$kept" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$spec" "$sha" "$agent" "$model" "$temperature" "$top_p" "$effort" "$steps" >> "$BENCH/arms.tsv"
 }
 
 # A review on Claude needs the CLI signed in. An unsigned one produces no review, or one that names another agent, so
@@ -462,7 +492,7 @@ review_judge_claude() {
 }
 
 bench_run() {
-  local slug="${1:-}"; [ -n "$slug" ] && [ "${slug#-}" = "$slug" ] || die "usage: ws bench run <slug> --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...]"
+  local slug="${1:-}"; [ -n "$slug" ] && [ "${slug#-}" = "$slug" ] || die "usage: ws bench run <slug> --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...]"
   shift
   local trials=1 par=1 dry=false a t tr row total=0 already=0 failed=0 label plain_flag="" holder d pruned=0; local -a arms=() tasks=() rows=()
   # No --review means the install's own judge: review.sh's WS_REVIEW_AGENT, or whatever it picks when that is empty.
@@ -483,7 +513,7 @@ bench_run() {
   # review time as any review would, with review.sh's own message.
   if $review_flag && [ "$REVIEW" = claude ]; then review_judge_claude; fi
   # One arm is enough to compare with the recorded first runs (report --baseline recorded).
-  [ ${#arms[@]} -ge 1 ] || die "give at least one arm: --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E]"
+  [ ${#arms[@]} -ge 1 ] || die "give at least one arm: --arm <label>=<git-ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N]"
   load_project "$slug"
   CORPUS="$WS/plans/$SLUG/bench/corpus.tsv"; BENCH="$RUNS/bench"; TSV="$BENCH/runs.tsv"
   [ -f "$CORPUS" ] || die "no corpus for $SLUG (ws --project $SLUG bench add <name>)"
@@ -509,7 +539,7 @@ bench_run() {
     done
     [ "$pruned" = 0 ] || echo "bench: removed $pruned stale arm copy left by a killed run"
   fi
-  declare -gA ARM_DIR=() ARM_AGENT=() ARM_MODEL=() ARM_TEMP=() ARM_TOP_P=() ARM_EFFORT=()
+  declare -gA ARM_DIR=() ARM_AGENT=() ARM_MODEL=() ARM_TEMP=() ARM_TOP_P=() ARM_EFFORT=() ARM_STEPS=()
   local -a labels=()
   for a in "${arms[@]}"; do resolve_arm "$a" "$dry" || exit 1; labels+=("${a%%=*}"); done
   [ "$(printf '%s\n' "${labels[@]}" | sort -u | wc -l)" -eq ${#labels[@]} ] || die "two arms share a label"
@@ -526,7 +556,10 @@ bench_run() {
       IFS=$'\t' read -r t label tr <<< "$row"
       got=$(python3 "$PY" runs-get "$TSV" "$t" "$label" "$tr")
       [ "${got#*$'\t'}" = "done" ] && { echo "done already: ${got%%$'\t'*} $t arm $label trial $tr"; continue; }
-      echo "would dispatch ${got:+${got%%$'\t'*}}${got:-bench-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')} task $t arm $label trial $tr base $(corpus_field "$t" base) budget \$$(corpus_field "$t" budget) timeout $(timeout_for "$t")m agent ${ARM_AGENT[$label]:-default} model ${ARM_MODEL[$label]:-default}${ARM_TEMP[$label]:+ temp ${ARM_TEMP[$label]}}${ARM_TOP_P[$label]:+ top_p ${ARM_TOP_P[$label]}}${ARM_EFFORT[$label]:+ effort ${ARM_EFFORT[$label]}} review ${REVIEW:-default}${plain_flag:+ plain}"
+      # The run reads arms/<label> once copied; before that copy the source directory is what it would carry.
+      d="$BENCH/arms/$label"; [ -d "$d" ] || d="${ARM_DIR[$label]:-}"
+      tp=$(bench_task_path "$d" "$t") || exit 1
+      echo "would dispatch ${got:+${got%%$'\t'*}}${got:-bench-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')} task $t brief ${tp#"$WS"/} arm $label trial $tr base $(corpus_field "$t" base) budget \$$(corpus_field "$t" budget) timeout $(timeout_for "$t")m agent ${ARM_AGENT[$label]:-default} model ${ARM_MODEL[$label]:-default}${ARM_TEMP[$label]:+ temp ${ARM_TEMP[$label]}}${ARM_TOP_P[$label]:+ top_p ${ARM_TOP_P[$label]}}${ARM_EFFORT[$label]:+ effort ${ARM_EFFORT[$label]}}${ARM_STEPS[$label]:+ WS_MAX_STEPS=${ARM_STEPS[$label]}} review ${REVIEW:-default}${plain_flag:+ plain}"
     done
     return 0
   fi
@@ -725,5 +758,5 @@ case "$sub" in
   review) bench_review "$@" ;;
   score) bench_score "$@" ;;
   report) bench_report "$@" ;;
-  *) die "usage: ws bench add <name>... | ws bench run <slug> --arm L=<ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...] | ws bench review <slug> [--arm L] [--limit N] [--dry-run] [runs...] | ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE] [--task NAME] [--arm LABEL] [--trial N] [--base REF] | ws bench report [--baseline L|recorded] [--runs DIR] <slug>..." ;;
+  *) die "usage: ws bench add <name>... | ws bench run <slug> --arm L=<ref|dir>[,agent=A][,model=M][,temp=T][,top_p=P][,effort=E][,steps=N] --arm ... [--review none|claude|opencode] [--plain] [--trials N] [--parallel P] [--dry-run] [tasks...] | ws bench review <slug> [--arm L] [--limit N] [--dry-run] [runs...] | ws bench score <slug> <run> [--events FILE] [--manifest FILE] [--sources FILE] [--workbook FILE] [--review FILE] [--task NAME] [--arm LABEL] [--trial N] [--base REF] | ws bench report [--baseline L|recorded] [--runs DIR] <slug>..." ;;
 esac
